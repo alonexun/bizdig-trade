@@ -1,0 +1,403 @@
+"""MCP Server 工具层测试
+====================
+用官方 SDK 的 in-memory 客户端（mcp.shared.memory）逐工具调用 bt_* 工具，
+断言返回结构；网络相关全部 monkeypatch 模拟，不真实外呼、不消耗 Comtrade 配额。
+真实 API 冒烟测试仅在配置 COMTRADE_API_KEY 时运行（skipif）。
+
+覆盖:
+  1. 服务器配置（name / host / port / streamable_http_path）
+  2. 工具注册完整性（6 个 bt_* + docstring 描述非空）
+  3. bt_hs_match：中文/显式编码/无匹配（空列表+建议）
+  4. bt_market_screen：默认/区域筛选/GDP 门槛空市场/未知区域
+  5. bt_trade_curves：缓存命中 0 配额、实时拉取、软限降级、配额异常、无 key
+  6. bt_bilateral：mock 成功、未知国家、软限降级、无 key
+  7. bt_industry_map / bt_validate：结构与兜底
+  8. API Key 中间件：未配置放行 / 配置后 401 / 有效 key 放行
+"""
+import json
+import os
+from datetime import datetime, timezone
+
+import anyio
+import pytest
+
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from server.main import mcp
+from tools import comtrade_client
+from tools.comtrade_client import ALPHA2_TO_NUMERIC, ComtradeFetcher, QuotaExhausted
+
+
+# ── 辅助：经 in-memory MCP 客户端调用工具 ──
+
+def call_tool(name: str, args: dict) -> dict:
+    """走完整 MCP 协议（in-memory transport）调用工具并解析 JSON 返回。"""
+
+    async def _run():
+        async with create_connected_server_and_client_session(mcp) as session:
+            await session.initialize()
+            result = await session.call_tool(name, args)
+            assert result.isError is False, \
+                f"工具 {name} 返回错误: {result.content[0].text if result.content else result}"
+            return json.loads(result.content[0].text)
+
+    return anyio.run(_run)
+
+
+# ── 1. 服务器配置 ──
+
+def test_server_config():
+    """FastMCP 实例配置：名称、监听地址、端口（BIZDIG_PORT 默认 8800）、挂载路径 /mcp。"""
+    assert mcp.name == "bizdig-trade"
+    assert mcp.settings.host == "0.0.0.0"
+    assert mcp.settings.port == 8800
+    assert mcp.settings.streamable_http_path == "/mcp"
+
+
+# ── 2. 工具注册 ──
+
+def test_list_tools_registers_all_six():
+    """6 个 bt_ 工具全部注册，且描述（docstring）非空——宿主 Agent 依赖描述传参。"""
+
+    async def _run():
+        async with create_connected_server_and_client_session(mcp) as session:
+            await session.initialize()
+            resp = await session.list_tools()
+            return {t.name: t.description for t in resp.tools}
+
+    tools = anyio.run(_run)
+    expected = {"bt_hs_match", "bt_market_screen", "bt_trade_curves",
+                "bt_bilateral", "bt_industry_map", "bt_validate"}
+    assert expected.issubset(tools)
+    for name, desc in tools.items():
+        if name in expected:
+            assert desc and len(desc.strip()) > 20, f"{name} 缺少中文 docstring"
+
+
+# ── 3. bt_hs_match ──
+
+def test_bt_hs_match_chinese_keyword():
+    r = call_tool("bt_hs_match", {"keyword": "锂电池"})
+    assert r["匹配数量"] > 0
+    first = r["匹配结果"][0]
+    assert first["hs_code"]
+    assert 0 <= first["置信度"] <= 0.99
+    assert first["匹配通道"] in ("字面", "语义")
+    assert r["建议"] == []
+
+
+def test_bt_hs_match_explicit_code_literal_channel():
+    r = call_tool("bt_hs_match", {"keyword": "850760"})
+    assert r["匹配结果"][0]["hs_code"] == "850760"
+    assert r["匹配结果"][0]["匹配通道"] == "字面"
+
+
+def test_bt_hs_match_no_match_returns_suggestions():
+    """边界：无匹配 HS 时不报错，返回空列表 + 建议。"""
+    r = call_tool("bt_hs_match", {"keyword": "xyzzyq不存在的词"})
+    assert r["匹配数量"] == 0
+    assert r["匹配结果"] == []
+    assert len(r["建议"]) >= 3
+
+
+# ── 4. bt_market_screen ──
+
+def test_bt_market_screen_default():
+    r = call_tool("bt_market_screen", {"hs_code": "850760"})
+    assert r["市场数量"] >= 5
+    first = r["市场列表"][0]
+    for key in ("国家代码", "国家", "GDP_usd", "进口规模_usd", "评分"):
+        assert key in first
+    assert all(0 <= m["评分"] <= 1 for m in r["市场列表"])
+    # 按评分降序
+    scores = [m["评分"] for m in r["市场列表"]]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_bt_market_screen_region_filter():
+    """区域筛选：中文名与区域代码等价，仅返回该区域国家。"""
+    for region in ("东南亚", "southeast_asia"):
+        r = call_tool("bt_market_screen", {"hs_code": "850760", "region": region})
+        whitelist = {"VN", "SG", "MY", "TH", "ID", "PH", "MM", "KH", "LA", "BN"}
+        assert r["市场数量"] >= 5
+        assert all(m["国家代码"] in whitelist for m in r["市场列表"])
+
+
+def test_bt_market_screen_min_gdp_empty():
+    """边界：GDP 门槛过高 → 空市场列表 + 放宽建议，不报错。"""
+    r = call_tool("bt_market_screen", {"hs_code": "850760", "min_gdp": 1e15})
+    assert r["市场数量"] == 0
+    assert r["市场列表"] == []
+    assert "放宽" in r["说明"]
+
+
+def test_bt_market_screen_unknown_region():
+    r = call_tool("bt_market_screen", {"hs_code": "850760", "region": "火星"})
+    assert r["市场数量"] == 0
+    assert "可用区域" in r["说明"]
+
+
+# ── 5. bt_trade_curves ──
+
+def _today_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _set_fetcher_key(monkeypatch):
+    fetcher = comtrade_client.get_fetcher()
+    monkeypatch.setattr(fetcher, "api_key", "test-key")
+    return fetcher
+
+
+def _boom_get(*args, **kwargs):
+    raise AssertionError("不应发生真实 HTTP 外呼（requests.get 被调用）")
+
+
+def test_bt_trade_curves_cache_hit_no_quota(monkeypatch):
+    """缓存命中路径：JP/854330 走本地缓存，0 次 API 调用、不消耗配额。"""
+    monkeypatch.setattr(comtrade_client.requests, "get", _boom_get)
+    before = comtrade_client._daily_call_count
+
+    r = call_tool("bt_trade_curves", {"hs_code": "854330", "country": "JP"})
+
+    assert r["data_source"] == "cache"
+    assert r["degraded"] is False
+    assert len(r["进口季度数据"]) > 0
+    assert r["lifecycle_stage"] in ("growing", "stable", "declining", "unknown")
+    assert "不消耗" in r["说明"]
+    # 配额计数不变：缓存路径 0 次 API 调用
+    assert comtrade_client._daily_call_count == before
+
+
+def test_bt_trade_curves_comtrade_fetch(monkeypatch):
+    """缓存未命中 → 实时拉取路径：fetch_lifecycle_batch 被调用一次，data_source=comtrade。"""
+    import server.tools_register as reg
+
+    calls = {"analyze": 0, "batch": 0}
+
+    def fake_analyze(cc, hs):
+        calls["analyze"] += 1
+        if calls["analyze"] == 1:
+            return {"quarterly_data": [], "data_source": "unavailable"}
+        return {
+            "quarterly_data": [100, 110, 120, 130, 200, 210, 220, 230],
+            "quarterly_labels": ["2024Q1", "2024Q2", "2024Q3", "2024Q4",
+                                 "2025Q1", "2025Q2", "2025Q3", "2025Q4"],
+            "china_export_quarterly": [1000, 1100, 1200, 1300,
+                                        1400, 1500, 1600, 1700],
+            "lifecycle_stage": "growing",
+            "import_growth_rate": 0.87,
+        }
+
+    def fake_batch(self, hs, ccs):
+        calls["batch"] += 1
+        return {}
+
+    monkeypatch.setattr(reg, "analyze_lifecycle_trend", fake_analyze)
+    monkeypatch.setattr(ComtradeFetcher, "fetch_lifecycle_batch", fake_batch)
+    _set_fetcher_key(monkeypatch)
+
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
+
+    assert calls["batch"] == 1
+    assert r["data_source"] == "comtrade"
+    assert r["degraded"] is False
+    assert len(r["进口季度数据"]) == 8
+    # CAGR = (近4季和-上4季和)/上4季和 = (860-460)/460
+    assert abs(r["CAGR"] - round((860 - 460) / 460, 4)) < 1e-9
+    assert r["lifecycle_stage"] == "growing"
+
+
+def test_bt_trade_curves_soft_limit_degraded(monkeypatch):
+    """软限降级（450 次/日）：返回 degraded=true + 中文说明，不外呼、不抛异常。"""
+    def fake_batch(self, hs, ccs):
+        raise AssertionError("软限触发时不应调用 fetch_lifecycle_batch")
+
+    monkeypatch.setattr(ComtradeFetcher, "fetch_lifecycle_batch", fake_batch)
+    monkeypatch.setattr(comtrade_client, "_daily_call_count",
+                       ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT)
+    monkeypatch.setattr(comtrade_client, "_daily_date", _today_str())
+    _set_fetcher_key(monkeypatch)
+
+    # US/850760 本地缓存未命中（US 的 import_trend 为空）→ 走 API 前置检查
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
+
+    assert r["data_source"] == "unavailable"
+    assert r["degraded"] is True
+    assert "配额" in r["说明"]
+    assert r["CAGR"] is None
+
+
+def test_bt_trade_curves_quota_exhausted_exception(monkeypatch):
+    """配额中途耗尽（QuotaExhausted）被工具层捕获为降级 dict，不向上抛异常。"""
+
+    def fake_batch(self, hs, ccs):
+        raise QuotaExhausted("Daily quota soft limit: 450")
+
+    monkeypatch.setattr(ComtradeFetcher, "fetch_lifecycle_batch", fake_batch)
+    monkeypatch.setattr(comtrade_client, "_daily_call_count", 0)
+    monkeypatch.setattr(comtrade_client, "_daily_date", _today_str())
+    _set_fetcher_key(monkeypatch)
+
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
+
+    assert r["degraded"] is True
+    assert r["data_source"] == "unavailable"
+    assert "配额" in r["说明"]
+
+
+def test_bt_trade_curves_no_api_key():
+    """无 COMTRADE_API_KEY：降级返回中文说明，不外呼。"""
+    fetcher = comtrade_client.get_fetcher()
+    # 不 monkeypatch api_key —— 复位为创建时的空 key（环境未配置时）
+    assert fetcher.api_key == ""
+
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
+
+    assert r["degraded"] is True
+    assert "COMTRADE_API_KEY" in r["说明"]
+
+
+# ── 6. bt_bilateral ──
+
+def test_bt_bilateral_mock_success(monkeypatch):
+    """mock Comtrade 返回：结构化双边数据 + degraded=false。"""
+
+    def fake_fetch(self, hs_code, country_codes, year=""):
+        return {cc: {"import_value_usd": 23980184.0, "year": "2023",
+                     "data_source": "UNComtrade_API", "cached": False}
+                for cc in country_codes}
+
+    monkeypatch.setattr(
+        ComtradeFetcher, "fetch_bilateral_from_china", fake_fetch)
+    monkeypatch.setattr(comtrade_client.requests, "get", _boom_get)
+    _set_fetcher_key(monkeypatch)
+
+    r = call_tool("bt_bilateral", {"hs_code": "850760", "country": "VN"})
+
+    assert r["目标国自华进口额_usd"] == 23980184.0
+    assert r["年度"] == "2023"
+    assert r["data_source"] == "comtrade"
+    assert r["degraded"] is False
+    assert "mirror" in r["数据口径"]
+
+
+def test_bt_bilateral_unknown_country():
+    """边界：未知国家代码 → 降级 dict + 说明，不报错。"""
+    r = call_tool("bt_bilateral", {"hs_code": "850760", "country": "XX"})
+    assert "XX" not in ALPHA2_TO_NUMERIC
+    assert r["degraded"] is True
+    assert r["目标国自华进口额_usd"] == 0
+    assert "未知国家代码" in r["说明"]
+
+
+def test_bt_bilateral_soft_limit_degraded(monkeypatch):
+    def fake_fetch(self, hs_code, country_codes, year=""):
+        raise AssertionError("软限触发时不应调用 fetch_bilateral_from_china")
+
+    monkeypatch.setattr(
+        ComtradeFetcher, "fetch_bilateral_from_china", fake_fetch)
+    monkeypatch.setattr(comtrade_client, "_daily_call_count",
+                       ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT)
+    monkeypatch.setattr(comtrade_client, "_daily_date", _today_str())
+    _set_fetcher_key(monkeypatch)
+
+    r = call_tool("bt_bilateral", {"hs_code": "850760", "country": "VN"})
+
+    assert r["degraded"] is True
+    assert "配额" in r["说明"]
+
+
+def test_bt_bilateral_no_api_key():
+    fetcher = comtrade_client.get_fetcher()
+    assert fetcher.api_key == ""
+
+    r = call_tool("bt_bilateral", {"hs_code": "850760", "country": "VN"})
+
+    assert r["degraded"] is True
+    assert "COMTRADE_API_KEY" in r["说明"]
+    assert r["目标国自华进口额_usd"] == 0
+
+
+# ── 7. bt_industry_map / bt_validate ──
+
+def test_bt_industry_map_keyword():
+    r = call_tool("bt_industry_map", {"keyword": "锂电池"})
+    assert r["HS匹配数量"] > 0
+    assert r["主要行业"] and r["主要行业"] != "未知"
+    assert isinstance(r["产业集群"], list)
+    assert "total_parks" in r["集聚统计"]
+    assert r["建议"] == []
+
+
+def test_bt_industry_map_unknown_fallback():
+    """边界：无法识别的关键词 → 行业'未知' + 全国兜底集群 + 建议。"""
+    r = call_tool("bt_industry_map", {"keyword": "xyzzyq"})
+    assert r["主要行业"] == "未知"
+    assert r["产业集群"][0]["cluster_city"] == "全国"
+    assert len(r["建议"]) >= 1
+
+
+def test_bt_validate_structure():
+    metrics = {
+        "industry_clusters": [{"city": "深圳"}, {"city": "不存在的城市ABC"}],
+        "merchants": [{"name": "宁德时代"}, {"name": "x"}],
+    }
+    r = call_tool("bt_validate", {
+        "hs_code": "850760", "country": "JP", "metrics": metrics})
+
+    assert r["交叉验证"]["total_ai"] == 2
+    assert r["交叉验证"]["validation"] in ("ok", "low_match")
+    assert r["商家验证"]["valid_count"] == 1  # "x" 过短被标记 invalid
+    assert 0 <= r["综合置信度"]["score"] <= 1
+    assert r["综合置信度"]["level"] in ("high", "medium", "low")
+    # JP 本地缓存仅有 854330，850760 应为未命中（确定性）
+    assert r["目标国贸易缓存命中"] is False
+
+
+# ── 8. API Key 中间件 ──
+
+def test_api_key_middleware(monkeypatch):
+    """X-API-Key 中间件：未配置全放行；配置后无效 key 401、有效 key 放行。"""
+    from starlette.testclient import TestClient
+
+    app = mcp.streamable_http_app()
+    init_body = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "clientInfo": {"name": "test", "version": "1.0"}},
+    }
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    with TestClient(app) as client:
+        # 1) BIZDIG_API_KEYS 未配置 → 全放行（不应 401）
+        monkeypatch.delenv("BIZDIG_API_KEYS", raising=False)
+        r1 = client.post("/mcp", json=init_body, headers=accept)
+        assert r1.status_code != 401
+
+        # 2) 配置后无 key / 错误 key → 401 + JSON 错误说明
+        monkeypatch.setenv("BIZDIG_API_KEYS", "key-1, key-2")
+        r2 = client.post("/mcp", json=init_body, headers=accept)
+        assert r2.status_code == 401
+        assert "X-API-Key" in r2.json()["message"]
+
+        # 3) 有效 key（含空格 trim）→ 放行
+        r3 = client.post("/mcp", json=init_body,
+                         headers={**accept, "X-API-Key": "key-2"})
+        assert r3.status_code != 401
+
+
+# ── 9. 真实 API 冒烟（仅配置 COMTRADE_API_KEY 时运行，消耗 1 次真实调用）──
+
+@pytest.mark.skipif(
+    not os.environ.get("COMTRADE_API_KEY"),
+    reason="COMTRADE_API_KEY 未配置，跳过真实 Comtrade API 冒烟测试",
+)
+def test_bt_trade_curves_real_api_smoke():
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "VN"})
+    assert r["data_source"] in ("cache", "comtrade", "unavailable")
+    assert "degraded" in r
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

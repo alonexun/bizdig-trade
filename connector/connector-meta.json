@@ -1,0 +1,25 @@
+{
+  "name": "BizDig 贸易分析",
+  "name_zh": "BizDig 贸易分析",
+  "name_en": "BizDig Trade",
+  "description": "外贸出口分析数据底座：HS 编码匹配、市场筛选、贸易双曲线、双边进口额、产业集群与结论交叉验证，基于 UN Comtrade 官方数据。",
+  "description_zh": "外贸出口分析数据底座：HS 编码匹配、市场筛选、贸易双曲线、双边进口额、产业集群与结论交叉验证，基于 UN Comtrade 官方数据。",
+  "description_en": "Deterministic China export analysis: HS code matching, market screening, trade curves, bilateral imports, industry clusters, and cross-validation, powered by UN Comtrade official data.",
+  "source": "bizdig-trade",
+  "type": "mcp",
+  "auth_mode": "token",
+  "version": "1.0.0",
+  "minWorkbuddyVersion": "4.23.0",
+  "examples_zh": [
+    "燃料电池出口东南亚怎么样？",
+    "锂电池的 HS 编码是什么？",
+    "越南从中国买了多少锂电池？年度金额",
+    "锂电池在日本的季度进口趋势怎么样",
+    "锂电池的产业集群在哪些城市"
+  ],
+  "examples_en": [
+    "How do fuel cell exports from China to Southeast Asia look?",
+    "What is the HS code for lithium batteries?",
+    "How much did Vietnam import from China in lithium batteries?"
+  ]
+}

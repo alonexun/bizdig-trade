@@ -1,0 +1,14 @@
+BizDig Trade
+Copyright 2026 alonexun
+
+This product includes software developed as part of the BizDig project.
+
+Data sources used by this product (data remains subject to the respective
+provider terms; see README "License & Data Attribution"):
+
+- Macro indicators compiled from the World Bank World Development Indicators
+  (WDI), The World Bank. Data files: CC BY 4.0 (worldbank.org).
+- Bilateral trade statistics retrieved at runtime from the UN Comtrade Plus
+  API (comtradeplus.un.org), United Nations Statistics Division.
+- HS 2022 nomenclature and industry keyword dictionaries maintained by the
+  BizDig project.

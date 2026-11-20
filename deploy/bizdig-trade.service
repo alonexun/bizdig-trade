@@ -1,0 +1,25 @@
+# bizdig-trade MCP Server — systemd 单元
+# 安装: sudo cp deploy/bizdig-trade.service /etc/systemd/system/
+#        sudo systemctl daemon-reload && sudo systemctl enable --now bizdig-trade
+# 详见 deploy/DEPLOY.md
+
+[Unit]
+Description=BizDig Trade MCP Server (FastMCP Streamable HTTP, port 8800)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bizdig
+Group=bizdig
+WorkingDirectory=/opt/bizdig-trade
+EnvironmentFile=/opt/bizdig-trade/.env
+ExecStart=/opt/bizdig-trade/.venv/bin/python -m server.main
+Restart=always
+RestartSec=3
+
+# 基础加固：进程不获取新特权（无 sudo/setuid 需求）
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

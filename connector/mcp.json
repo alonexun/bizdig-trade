@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "bizdig-trade": {
+      "type": "streamableHttp",
+      "url": "${BIZDIG_BASE_URL}/mcp",
+      "headers": {
+        "X-API-Key": "${BIZDIG_API_KEY}"
+      },
+      "timeout": 60000
+    }
+  }
+}

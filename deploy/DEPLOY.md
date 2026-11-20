@@ -1,0 +1,257 @@
+# BizDig Trade 服务端部署手册（v1）
+
+> 适用环境：Ubuntu 22.04 / Debian 12，已有域名且 DNS 已解析到本机。
+> 架构：客户端 → **nginx (443, HTTPS)** → `127.0.0.1:8800`（FastMCP Streamable HTTP），
+> 后端由 systemd 常驻管理，日志走 journalctl，鉴权走 `X-API-Key`，用量记入 `data/metering.sqlite`。
+> 8800 端口**不对外**，仅本机回环可由 nginx 访问。
+
+---
+
+## 0. 部署总览
+
+| 组件 | 说明 |
+|---|---|
+| `deploy/bizdig-trade.service` | systemd 单元（本仓库自带，复制即用） |
+| `deploy/nginx-bizdig-trade.conf` | nginx 站点配置（本仓库自带，改 3 处占位符） |
+| `deploy/env.example` | `.env` 模板（五个环境变量，含免费额度） |
+| 运行用户 | 系统用户 `bizdig`（无登录 shell） |
+| 部署目录 | `/opt/bizdig-trade`（代码 + venv + .env + data） |
+
+以下所有命令默认以 sudo 权限在服务器上执行。
+
+## 1. 前置：建系统用户与目录
+
+```bash
+# 建无登录权限的系统用户（同时创建同名组，家目录即部署目录）
+sudo adduser --system --group --home /opt/bizdig-trade --shell /usr/sbin/nologin bizdig
+sudo chown bizdig:bizdig /opt/bizdig-trade
+sudo chmod 750 /opt/bizdig-trade
+```
+
+## 2. 获取代码（私有仓库）
+
+```bash
+sudo apt update && sudo apt install -y git
+```
+
+私有仓库二选一：
+
+- **SSH deploy key（推荐，只读且不暴露凭据）**：
+
+  ```bash
+  sudo -u bizdig ssh-keygen -t ed25519 -f /opt/bizdig-trade/.ssh/id_ed25519 -N ""
+  sudo cat /opt/bizdig-trade/.ssh/id_ed25519.pub
+  # 把公钥添加到 Git 托管仓库的 Deploy Keys（只读即可）
+  sudo -u bizdig git clone git@<你的git主机>:<org>/bizdig-trade.git /opt/bizdig-trade
+  ```
+
+- **PAT（个人访问令牌）**：`git clone https://<PAT>@<你的git主机>/<org>/bizdig-trade.git /opt/bizdig-trade`。
+  注意 PAT 会留在 remote URL 里（`git remote -v` 可见），仅建议临时使用。
+
+> 克隆目标目录已存在时须为空目录（第 1 步新建的家目录即为空，可直接克隆）。
+> 克隆后确认属主：`sudo chown -R bizdig:bizdig /opt/bizdig-trade`。
+
+## 3. Python 3.11 虚拟环境与依赖
+
+- **Debian 12**：自带 Python 3.11，直接 `sudo apt install -y python3.11 python3.11-venv`。
+- **Ubuntu 22.04**：默认 Python 3.10，需先启用 deadsnakes PPA：
+
+  ```bash
+  sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt update
+  sudo apt install -y python3.11 python3.11-venv
+  ```
+
+建 venv 并装依赖：
+
+```bash
+sudo -u bizdig /usr/bin/python3.11 -m venv /opt/bizdig-trade/.venv
+sudo -u bizdig /opt/bizdig-trade/.venv/bin/pip install -r /opt/bizdig-trade/requirements.txt
+```
+
+## 4. 编写 .env 与生成首个 API Key
+
+```bash
+cd /opt/bizdig-trade
+sudo -u bizdig cp deploy/env.example .env
+sudo -u bizdig nano .env        # 或 vim，填写下述变量
+sudo chmod 600 .env
+```
+
+变量（详见 `deploy/env.example` 内注释）：
+
+| 变量 | 说明 |
+|---|---|
+| `COMTRADE_API_KEY` | UN Comtrade API Key（comtradeplus.un.org 注册获取；不配则实时拉取类工具降级） |
+| `BIZDIG_PORT` | 监听端口，默认 8800；改了须同步改 nginx 的 `proxy_pass` |
+| `BIZDIG_API_KEYS` | `X-API-Key` 白名单（逗号分隔）；**推荐留空**，改用下面命令生成 |
+| `BIZDIG_DAILY_LIMIT_PER_KEY` | 每免费 Key 每日工具调用上限，默认 20；**公共实例务必保持开启**（服务端共享单个 Comtrade key 的 450 次/日配额）；<=0 不限制 |
+| `BIZDIG_CACHE_DIR` | 运行时缓存目录（Comtrade 缓存 + 每日配额计数），默认 `data/cache/`，一般不改 |
+
+生成首个 API Key（写入 SQLite 的 `api_keys` 表，自动具备鉴权效力，且被计量统计覆盖）：
+
+```bash
+cd /opt/bizdig-trade
+sudo -u bizdig .venv/bin/python -m metering.gen_key "首个用户"
+# 输出形如: bt_1a2b3c4d...  ← 完整复制保存，配置到客户端的 X-API-Key 请求头
+```
+
+> 鉴权规则：有效 key 集合 = `BIZDIG_API_KEYS` 环境变量 ∪ `api_keys` 表；两边都为空 = 完全不鉴权（公网部署务必至少生成一个 key）。
+> 额度规则：每免费 Key 每日默认 20 次工具调用（超出当日返回降级结果、UTC 0 点重置）；给自己/付费用户调大或设 `<=0` 放开。
+
+## 5. systemd 安装、启动与防火墙
+
+```bash
+sudo cp /opt/bizdig-trade/deploy/bizdig-trade.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bizdig-trade
+systemctl status bizdig-trade --no-pager     # 应为 active (running)
+```
+
+防火墙只放行 80/443（8800 不对外；服务监听 0.0.0.0:8800，靠防火墙拦截）：
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw enable
+sudo ufw status verbose        # 确认 8800 不在放行列表
+```
+
+> 若服务器在云上且未用 ufw，改用云厂商安全组放行 80/443，不放行 8800。
+
+## 6. nginx 站点（两个分支）
+
+### 分支 A：服务器已有 nginx 与证书（常见情况）
+
+```bash
+sudo cp /opt/bizdig-trade/deploy/nginx-bizdig-trade.conf /etc/nginx/sites-available/bizdig-trade.conf
+sudo nano /etc/nginx/sites-available/bizdig-trade.conf
+# 改 3 处占位符：<域名>（两处 server_name + 证书路径）、
+# ssl_certificate / ssl_certificate_key 换成已有证书实际路径
+sudo ln -s /etc/nginx/sites-available/bizdig-trade.conf /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### 分支 B：服务器还没有 nginx（或没有证书）
+
+```bash
+sudo apt install -y nginx certbot python3-certbot-nginx
+```
+
+证书还没办过，先申请（`--standalone` 会临时占用 80 端口，保持 nginx 未启动即可）：
+
+```bash
+sudo systemctl stop nginx 2>/dev/null || true
+sudo certbot certonly --standalone -d <域名> -m <你的邮箱> --agree-tos
+# 证书生成在 /etc/letsencrypt/live/<域名>/ 下，正是站点配置里的默认示例路径
+```
+
+然后按**分支 A** 的步骤放置并启用站点配置（certbot 默认证书路径无需再改），最后：
+
+```bash
+sudo systemctl enable --now nginx
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+> 已有证书的环境**无需**安装 certbot；certbot 只在"无证书"分支需要。
+> 两个分支启用站点后，均可顺手验证 80 跳转：`curl -I http://<域名>/mcp` 应返回 `301`。
+
+## 7. 冒烟验证清单（部署完必做）
+
+以下 `<域名>`/`<key>` 替换为实际值。
+
+**① 服务与端口**
+
+```bash
+systemctl status bizdig-trade --no-pager      # active (running)，无报错栈
+ss -tlnp | grep 8800                          # 仅本机可见（0.0.0.0:8800 由防火墙拦外网）
+```
+
+**② MCP 初始化握手（HTTPS + 反代 + 鉴权全链路）**
+
+```bash
+curl -N -X POST https://<域名>/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "X-API-Key: <key>" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke-test","version":"1.0.0"}}}'
+```
+
+预期：HTTP 200，响应体为 JSON-RPC result，含 `"serverInfo"`；`Content-Type` 为 `application/json` 或 `text/event-stream`。
+`-N` 禁用 curl 缓冲，SSE 响应需实时可见。
+若响应头含 `mcp-session-id: <会话ID>`，记下来供 ③ 使用。
+
+**③ 真实工具调用（可选，为 ④ 制造一条计量记录）**
+
+```bash
+# 已初始化通知（携带 ② 的会话 ID；若 ② 未返回会话头则省略该头）
+curl -s -X POST https://<域名>/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "X-API-Key: <key>" -H "mcp-session-id: <会话ID>" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# 调用一次 bt_hs_match
+curl -s -X POST https://<域名>/mcp \
+  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "X-API-Key: <key>" -H "mcp-session-id: <会话ID>" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bt_hs_match","arguments":{"keyword":"燃料电池"}}}'
+```
+
+**④ 计量记录确认**
+
+```bash
+cd /opt/bizdig-trade
+sudo -u bizdig .venv/bin/python -m metering.stats
+```
+
+预期：总调用 ≥ 1，按 Key 分布里出现 `<key>` 后 6 位与标签"首个用户"，按工具分布出现 `bt_hs_match`。
+> 注意：计量层记录的是 **bt_ 工具调用**，② 的 initialize 握手本身不产生记录——所以先做 ③（或在 WorkBuddy 里实际问一次"燃料电池出口东南亚怎么样？"）再看 ④。
+
+**⑤ 客户端接入**：按根 README「一、WorkBuddy 个人用户接入指引」配置地址 `https://<域名>/mcp` 与 `X-API-Key`，确认 6 个 `bt_` 工具可见。
+
+## 8. 日常运维
+
+**看日志（实时跟踪）：**
+
+```bash
+journalctl -u bizdig-trade -f          # 实时
+journalctl -u bizdig-trade -n 100      # 最近 100 行
+journalctl -u bizdig-trade --since "1 hour ago"
+```
+
+**更新流程（代码或依赖变更后）：**
+
+```bash
+cd /opt/bizdig-trade
+sudo -u bizdig git pull
+sudo -u bizdig .venv/bin/pip install -r requirements.txt   # 仅依赖变更时需要
+sudo systemctl restart bizdig-trade
+systemctl status bizdig-trade --no-pager                   # 确认拉起
+```
+
+**备份数据（`data/` 下的 SQLite，含 key 表与用量记录）：**
+
+```bash
+sudo mkdir -p /var/backups/bizdig
+# 在线安全备份（sqlite3 .backup，不停服）
+sudo sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdig/metering-$(date +%F).sqlite'"
+```
+
+建议 crontab 每日备份（`sudo crontab -e`）：
+
+```
+30 3 * * * sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdig/metering-$(date +\%F).sqlite'"
+```
+
+## 9. 故障排查表
+
+| 现象 | 最可能原因 | 解法 |
+|---|---|---|
+| **502 Bad Gateway** | 后端未运行，或 8800 未监听/端口不一致 | `systemctl status bizdig-trade`、`journalctl -u bizdig-trade -n 50`；`ss -tlnp | grep 8800`；核对 `.env` 的 `BIZDIG_PORT` 与 nginx `proxy_pass` 端口一致 |
+| **404 Not Found** | 路径不是 `/mcp`，或站点未启用/命中默认站点 | 客户端地址必须以 `/mcp` 结尾；确认 `sites-enabled` 软链存在、`nginx -t && systemctl reload nginx`；检查 `server_name` 是否与域名匹配 |
+| **SSE 断流 / 响应被截断 / 长时间无输出** | nginx 缓冲未关、读超时过短，或客户端侧缓冲 | 确认站点配置含 `proxy_buffering off`、`proxy_cache off`、`proxy_read/send_timeout 3600s`、`proxy_http_version 1.1` + `Connection ""`；验证用 `curl -N`；客户端保持 MCP 心跳 |
+| **401 无效的 X-API-Key** | 请求头未带 key、key 拼错，或 nginx 剥离了自定义头 | 核对客户端 `X-API-Key` 与第 4 步生成的 key；重新 `python -m metering.gen_key`；确认站点配置显式 `proxy_set_header X-API-Key $http_x_api_key;` |
+
+## 10. v1.1 预留（计费上线）
+
+免费额度拦截已随 v1 上线（`BIZDIG_DAILY_LIMIT_PER_KEY`，见第 4 节）。v1.1 收费版在此之上叠加**支付与订阅**（兑换码/微信支付 → 按 Key 分档额度：Free 20 次/日、Pro 更高），部署拓扑完全不变：systemd 单元、nginx 配置、`.env` 变量、备份与更新流程全部沿用。上线时的动作仅是：`git pull` + `systemctl restart bizdig-trade`（见第 8 节更新流程）。
