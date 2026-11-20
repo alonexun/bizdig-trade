@@ -7,13 +7,13 @@
   "docLabel": "如何部署服务并获取 API Key？",
   "fields": [
     {
-      "key": "BIZDIG_BASE_URL",
-      "label": "服务地址",
-      "label_en": "Server URL",
+      "key": "BIZDIG_HOST",
+      "label": "服务域名",
+      "label_en": "Server host",
       "type": "text",
       "required": true,
-      "placeholder": "https://your-domain.com",
-      "description": "BizDig Trade 服务地址（域名或 IP:端口，末尾不加 /mcp）。自部署参见仓库 deploy/DEPLOY.md，或向实例提供方索取。"
+      "placeholder": "mcp.your-domain.com",
+      "description": "BizDig Trade 服务地址，只填域名或 IP:端口（不含 https:// 前缀，末尾不加 /mcp，连接将使用 HTTPS）。自部署参见仓库 deploy/DEPLOY.md，或向实例提供方索取。"
     },
     {
       "key": "BIZDIG_API_KEY",

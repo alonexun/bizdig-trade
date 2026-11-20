@@ -2,7 +2,7 @@
   "mcpServers": {
     "bizdig-trade": {
       "type": "streamableHttp",
-      "url": "${BIZDIG_BASE_URL}/mcp",
+      "url": "https://${BIZDIG_HOST}/mcp",
       "headers": {
         "X-API-Key": "${BIZDIG_API_KEY}"
       },
