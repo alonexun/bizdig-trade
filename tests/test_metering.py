@@ -10,10 +10,13 @@
   7. 中间件：env ∪ api_keys 表，DB key 放行、无 key 401
   8. api_key ContextVar 归因（HTTP 侧同链路）
   9. stats 聚合与空库容错
+  10. api_keys 演进列迁移（旧库自动补列、幂等）、按 Key 限额读写、gen_key --limit
+  11. stats 免费额度撞顶信号
 
 所有测试经 conftest 的 autouse fixture 与真实 data/metering.sqlite 隔离。
 """
 import json
+import sqlite3
 
 import anyio
 import pytest
@@ -272,6 +275,108 @@ def test_stats_date_filter_and_empty_db(capsys):
     rc = stats.main(["--from", today, "--to", today])
     assert rc == 0
     assert "总调用量: 3 次" in capsys.readouterr().out
+
+
+# ── 5. api_keys 演进列迁移 ──
+
+def _legacy_key(tmp_path, monkeypatch) -> str:
+    """造一个旧结构（仅 key/label/created_at）的库并写入一个 key。"""
+    legacy = tmp_path / "legacy.sqlite"
+    key = "bt_legacy0000000000000000000000aa"
+    with sqlite3.connect(str(legacy)) as conn:
+        conn.execute("CREATE TABLE api_keys(key TEXT PRIMARY KEY, "
+                     "label TEXT, created_at TEXT)")
+        conn.execute("INSERT INTO api_keys VALUES(?, ?, ?)",
+                     (key, "老客户", "2026-01-01T00:00:00+00:00"))
+    monkeypatch.setattr(store, "_db_path", legacy)
+    return key
+
+
+def test_legacy_db_migrated_idempotently(tmp_path, monkeypatch):
+    """旧库首次建连自动补三列，旧 key 记录完整保留；再次建连不报错。"""
+    key = _legacy_key(tmp_path, monkeypatch)
+
+    meta = store.get_key_meta(key)
+    assert meta == {"key": key, "label": "老客户",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "daily_limit": None, "source": "gen_key", "contact": None}
+
+    with store.connect() as conn:  # 二次建连：迁移无操作、无异常
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    assert {"daily_limit", "source", "contact"} <= cols
+    assert store.key_exists(key)
+
+
+def test_set_daily_limit_keeps_other_fields():
+    """提额只改 daily_limit，不动标签/创建时间；清除覆盖回到默认；表外 key 返回 False。"""
+    key = gen_key.generate_key("提额客户", daily_limit=50)
+    before = store.get_key_meta(key)
+    assert before["daily_limit"] == 50 and before["source"] == "gen_key"
+
+    assert store.set_daily_limit(key, 500) is True
+    after = store.get_key_meta(key)
+    assert after["daily_limit"] == 500
+    assert after["label"] == before["label"] == "提额客户"
+    assert after["created_at"] == before["created_at"]
+
+    assert store.set_daily_limit(key, None) is True
+    assert store.get_key_meta(key)["daily_limit"] is None
+    assert store.set_daily_limit("bt_doesnotexist", 1) is False
+
+
+def test_gen_key_limit_cli(capsys):
+    """--limit 给新 key 设限额；--key --limit 改已有 key；default 清除覆盖。"""
+    rc = gen_key.main(["付费客户", "--limit", "500"])
+    out = capsys.readouterr().out
+    key = out.splitlines()[0].split("key: ")[1]
+    assert rc == 0 and "每日 500 次" in out
+    assert store.get_key_meta(key)["daily_limit"] == 500
+
+    created = store.get_key_meta(key)["created_at"]
+    rc = gen_key.main(["--key", key, "--limit", "default"])
+    assert rc == 0
+    assert store.get_key_meta(key)["daily_limit"] is None
+    assert store.get_key_meta(key)["created_at"] == created
+
+    assert gen_key.main(["--key", "bt_nope", "--limit", "5"]) == 1
+
+
+# ── 6. stats 免费额度撞顶信号 ──
+
+def test_stats_quota_exceeded_signal():
+    """撞顶 Key 数按 Key 去重、超限次数与明细（含联系方式、限额）正确。"""
+    key_a = "bt_" + "a" * 26 + "a12345"
+    key_b = "bt_" + "b" * 26 + "b67890"
+    store.insert_api_key(key_a, "撞顶客户", source="signup",
+                         contact="a@example.com")
+    store.insert_api_key(key_b, "没撞顶", daily_limit=200)
+    for _ in range(5):
+        store.log_call(key_a, "bt_hs_match", 1.0, None, 0, False,
+                       "quota_exceeded (20/20)")
+    for _ in range(3):
+        store.log_call(key_a, "bt_hs_match", 1.0, None, 0, True, None)
+    store.log_call(key_b, "bt_hs_match", 1.0, None, 0, True, None)
+
+    report = stats.build_report()
+    signal = report.split("── 免费额度撞顶信号 ──")[1]
+    assert "撞顶 Key 数: 1 个 | 超限尝试: 5 次" in signal
+    assert ("…a12345  [撞顶客户]  超限 5 次 / 成功 3 次 / 限额 默认"
+            "  联系方式: a@example.com") in signal
+    assert "b67890" not in signal            # 未撞顶的 key 不进明细
+    # 按 Key 分布：设了独立限额的 key 标注限额
+    assert "…b67890  [没撞顶]       1 次（限额 200）" in report
+
+
+def test_stats_quota_exceeded_signal_anonymous_and_empty():
+    """anonymous 共享桶的超限单列、不计入 Key 数；无记录时输出 0。"""
+    assert "撞顶 Key 数: 0 个 | 超限尝试: 0 次" in stats.build_report()
+
+    for _ in range(2):
+        store.log_call("anonymous", "bt_hs_match", 1.0, None, 0, False,
+                       "quota_exceeded (20/20)")
+    signal = stats.build_report().split("── 免费额度撞顶信号 ──")[1]
+    assert "撞顶 Key 数: 0 个 | 超限尝试: 2 次" in signal
+    assert "anonymous 共享桶 2 次，未计入 Key 数" in signal
 
 
 if __name__ == "__main__":

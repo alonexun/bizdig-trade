@@ -15,11 +15,14 @@ bizdig-trade/
 ├── data/export/       # 本地数据字典快照（HS2022/宏观指标/产业集群/区域表，随版本发布）
 ├── data/cache/        # 运行时缓存 + 每日配额计数（gitignore，仅存在于部署机）
 ├── skills/            # 3 份方法论 SKILL.md（供宿主 Agent 加载）
-├── metering/          # API Key 生成、用量统计、免费额度限额
+├── metering/          # API Key 生成与提额、自助申请、用量统计、免费额度限额
 ├── connector/         # WorkBuddy Connector 市场发布包
+├── connector-dsh/     # DeepSeek Harness 连接器描述符与提交说明
 ├── deploy/            # systemd + nginx 部署工件与手册
-└── tests/             # pytest 测试套件（103 passed / 2 skipped）
+└── tests/             # pytest 测试套件（121 passed / 2 skipped）
 ```
+
+> **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用）。
 
 ---
 
@@ -27,7 +30,7 @@ bizdig-trade/
 
 ### 1. 添加 MCP Server
 
-1. 自行部署本服务（见 [deploy/DEPLOY.md](deploy/DEPLOY.md)），或使用实例提供方提供的两个信息：服务地址（形如 `https://<你的域名>/mcp`）与 API Key（`X-API-Key` 请求头的值，服务方通过 `python -m metering.gen_key "标签"` 生成）；
+1. 自行部署本服务（见 [deploy/DEPLOY.md](deploy/DEPLOY.md)），或使用实例提供方提供的两个信息：服务地址（形如 `https://<你的域名>/mcp`）与 API Key（`X-API-Key` 请求头的值，由服务方通过 `python -m metering.gen_key "标签"` 生成，或在 <https://des-hy.com/signup> 自助申请）；
 2. 在 WorkBuddy 的 MCP 连接设置中新增连接，类型选择 **Streamable HTTP**；
 3. 地址填写 `https://<你的域名>/mcp`；
 4. 请求头添加 `X-API-Key: <你的key>`；
@@ -118,6 +121,10 @@ BIZDIG_PORT=<监听端口，默认 8800>
 BIZDIG_API_KEYS=<逗号分隔的 X-API-Key 白名单，不配则全放行>
 BIZDIG_DAILY_LIMIT_PER_KEY=<每 Key 每日工具调用上限，默认 20；<=0 不限制>
 BIZDIG_CACHE_DIR=<运行时缓存目录，默认 data/cache/（已 gitignore）>
+BIZDIG_SIGNUP_ENABLED=<自助申请开关，默认关闭；填 1 开放 /signup>
+BIZDIG_SIGNUP_IP_PER_DAY=<同一 IP 每日申请上限，默认 3>
+BIZDIG_SIGNUP_DAILY_CAP=<全部用户每日申请总上限，默认 50>
+BIZDIG_SIGNUP_URL=<额度用完时提示的申请/提额地址，不配则不提示>
 ```
 
 > **免费额度**：每个 API Key 每日默认 20 次工具调用（超出当日返回 `degraded` 降级结果，UTC 0 点重置）。额度说明注入在每个工具的描述中，Agent 会在首次调用时向用户转述。公共实例务必保持限额——服务端共享单个 Comtrade key（每日 450 次软限）。私有部署可设 `<=0` 放开。
@@ -132,9 +139,14 @@ python -m pytest tests -v    # 运行测试套件（mock 网络，不消耗 Comt
 ### API Key 管理
 
 ```powershell
-python -m metering.gen_key "用户标签"   # 生成新的 X-API-Key
-python -m metering.stats                # 查看各 key 的调用统计
+python -m metering.gen_key "用户标签"                        # 生成新的 X-API-Key（默认额度）
+python -m metering.gen_key "付费用户" --limit 500            # 新签发时就指定每日限额
+python -m metering.gen_key --key bt_xxx --limit 500          # 给已有 Key 提额（0 = 不限）
+python -m metering.gen_key --key bt_xxx --limit default      # 恢复为默认额度
+python -m metering.stats                                     # 调用统计 + 免费额度撞顶信号
 ```
+
+某个 Key 自己的限额优先于全局默认；提额只改限额，不动标签与创建时间。`metering.stats` 报告末尾的「免费额度撞顶信号」列出撞到免费上限的 Key 及其联系方式——这是判断该不该做付费的直接依据。
 
 Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
 
@@ -147,6 +159,49 @@ Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](depl
 | 双边贸易额/贸易双曲线 | UN Comtrade Plus API（官方统计） | 查询时实时拉取并写入 `data/cache/` 运行时缓存（30 天 TTL，配额耗尽时作降级数据源）；每日配额软限 450 次（计数持久化，重启不归零）。年度数据有 12–18 个月发布滞后，工具按候选年份链（近 4 年）自动回退 |
 | 宏观指标（GDP/人均 GDP/增长率） | 世界银行 WDI | 随 `data/export/market_profiles.json` 静态发布，版本化更新 |
 | HS 编码字典/行业关键词/产业集群分布 | 本地 `data/export/*.json`（HS2022 章节 + 产业园分布） | 随版本发布更新 |
+
+---
+
+## 八、自助申请 API Key
+
+公共实例开放了公开的申请页 **<https://des-hy.com/signup>**（自部署默认关闭，设 `BIZDIG_SIGNUP_ENABLED=1` 开启）：
+
+1. 打开申请页，联系方式选填（邮箱或微信，便于后续沟通提额），点「申请」；
+2. 页面显示一个 `bt_` 开头的 Key——**只显示这一次**，请立即保存；服务端不提供查询已有 Key 的接口；
+3. 用 `https://des-hy.com/mcp` + 请求头 `X-API-Key: <你的 Key>` 接入任一支持 Streamable HTTP 的宿主。
+
+签发的 Key 立即生效，按默认免费额度（每日 20 次）计量。额度用完时，工具返回里会带上申请页地址。
+
+**防刷**：自助申请默认关闭，开启后同一 IP 每日最多 3 次、全体用户每日最多 50 个（均可由环境变量调整）。公共实例共享单个 Comtrade key 的 450 次/日软限，放开申请不限流等于让批量刷 Key 绕过免费额度，所以这两道闸在公共实例上不要随意调大。
+
+**自己部署时**：`/signup` 是唯一不要求 `X-API-Key` 的路径，其余路径鉴权不变。它依赖 nginx 透传 `X-Real-IP` 做限流，站点配置里须带上（见 `deploy/nginx-bizdig-trade.conf`）。
+
+---
+
+## 九、DeepSeek Harness 接入指引
+
+**方式一：从 MCP 连接器市场安装（推荐）**
+
+在 DeepSeek Harness 中安装 `dsh-mcp-connector` 插件，打开「MCP 连接器」市场，在「调研分析」分类下找到 **BizDig 贸易分析**，点击卡片上的「获取 API Key」去 <https://des-hy.com/signup> 申请，回到卡片填入即可。工具以 `mcp__bizdig-trade__bt_*` 的形式出现。
+
+卡片描述符源文件与上架流程见 [`connector-dsh/`](connector-dsh/README.md)。该市场由社区维护，收录不代表 DeepSeek 或企查查的官方背书。
+
+**方式二：手动配置 mcpServers**
+
+不经市场，把服务地址和请求头写进 DeepSeek Harness 的 MCP 配置（`dsh-mcp-connector` 支持直接导入 `mcpServers` JSON）。核心就是 `url` 与 `headers` 两项，`type` 等字段的写法以你所用宿主版本的文档为准：
+
+```json
+{
+  "mcpServers": {
+    "bizdig-trade": {
+      "url": "https://des-hy.com/mcp",
+      "headers": { "X-API-Key": "<你的Key>" }
+    }
+  }
+}
+```
+
+**首次验证**：接入后问一句 **"燃料电池出口东南亚怎么样？"**，预期 Agent 依次调用 `bt_hs_match` → `bt_market_screen` → `bt_trade_curves` / `bt_bilateral`，回答带 HS 编码、国家列表与数据来源说明。
 
 ---
 

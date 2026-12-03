@@ -6,6 +6,8 @@
 规则:
     - 每个 API Key 每日默认 20 次工具调用，环境变量
       BIZDIG_DAILY_LIMIT_PER_KEY 覆盖（<=0 表示不限制，供私有部署/付费放开）；
+      api_keys 表里某个 Key 自己的 daily_limit 非 NULL 时优先于全局默认
+      （提额机制，见 resolve_daily_limit）；
     - 当日口径: UTC 日期（与 comtrade_client 配额跨天重置口径一致）；
     - 达到限额后工具不再执行，返回 degraded 降级结果（不抛异常，符合
       "工具永不抛异常"铁律），并向 call_log 记一条 ok=0/err=quota_exceeded；
@@ -54,13 +56,38 @@ def _identity(api_key: str) -> str:
         return "anonymous"
 
 
+def resolve_daily_limit(api_key: str) -> int:
+    """解析某个身份实际生效的每日限额；<=0 表示不限额。
+
+    顺序: Key 在 api_keys 表且 daily_limit 非 NULL → 用该值（含 0，即该 Key
+    不限）；否则 → 全局默认。anonymous 共享桶、表外 Key 与查表异常均用全局
+    默认——限额层故障绝不拦死业务。
+    """
+    default = get_daily_limit()
+    if not api_key or api_key == "anonymous":
+        return default
+    try:
+        meta = store.get_key_meta(api_key)
+    except Exception:  # noqa: BLE001 —— 观测层故障不拦业务
+        return default
+    if meta and meta.get("daily_limit") is not None:
+        return int(meta["daily_limit"])
+    return default
+
+
+def _signup_hint() -> str:
+    """配置了 BIZDIG_SIGNUP_URL 时返回自助申请/提额提示句，否则空串。"""
+    url = os.environ.get("BIZDIG_SIGNUP_URL", "").strip()
+    return f"可自助申请或申请提额：{url}。" if url else ""
+
+
 def check_quota(api_key: str) -> tuple[bool, int, int]:
     """判断是否放行。返回 (allowed, used_today, limit)。
 
     used_today 为本次调用之前已完成的次数；limit<=0 表示不限额。
     查询异常时放行（限额层故障绝不拦死业务）。
     """
-    limit = get_daily_limit()
+    limit = resolve_daily_limit(api_key)
     if limit <= 0:
         return True, 0, limit
     try:
@@ -84,7 +111,7 @@ def _quota_info(used_after: int, limit: int, first_today: bool) -> dict:
             f"免费额度提示：当前 API Key 每日 {limit} 次工具调用，"
             f"今日已用 {used_after}/{limit}；超出后当日返回降级结果、"
             "UTC 0 点自动重置。如需更多额度请联系服务方，或自行部署"
-            "（开源仓库 github.com/alonexun/bizdig-trade）。"
+            f"（开源仓库 github.com/alonexun/bizdig-trade）。{_signup_hint()}"
         )
     return info
 
@@ -97,7 +124,8 @@ def _quota_exceeded_result(api_key: str, used: int, limit: int) -> dict:
         "error": _ERR_QUOTA,
         "message": (
             f"今日免费额度已用完（{used}/{limit}）。该 API Key 当日暂停调用，"
-            "UTC 0 点自动重置；可联系服务方提升额度，或基于开源仓库自行部署。"
+            f"UTC 0 点自动重置；可联系服务方提升额度，或基于开源仓库自行部署。"
+            f"{_signup_hint()}"
         ),
         "quota": {"used_today": used, "daily_limit": limit,
                   "reset": "UTC 0 点重置"},
@@ -140,7 +168,8 @@ def apply_quota_doc(fn) -> None:
     base = fn.__doc__ or ""
     fn.__doc__ = (
         base.rstrip()
-        + f"\n\n【免费额度】每个 API Key 每日 {limit} 次工具调用；超出后当日"
+        + f"\n\n【免费额度】每个 API Key 每日 {limit} 次工具调用（默认额度，"
+          "可由服务方按 Key 调整）；超出后当日"
           "返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在"
           "返回的 quota.notice 中再次提示。"
     )

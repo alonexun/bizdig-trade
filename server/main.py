@@ -11,6 +11,8 @@
              免费额度: 每 API Key 每日工具调用上限（BIZDIG_DAILY_LIMIT_PER_KEY，
              默认 20，<=0 不限），超限返回 degraded 降级结果，详见 metering/limits.py；
              所有调用记 metering.call_log（观测 + 配额依据）。
+    - 公开路径: /signup（GET 申请页 / POST 自助签发 Key）不要求 X-API-Key，
+               由 metering/signup.py 做开关与防刷；其余路径鉴权规则不变。
 
 运行:
     python server/main.py            # 或
@@ -23,6 +25,7 @@
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -32,14 +35,23 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E402
 
+from metering import limits, signup  # noqa: E402
 from server.tools_register import register_all_tools  # noqa: E402
+
+_SIGNUP_PAGE = Path(__file__).resolve().parent / "signup_page.html"
+_SIGNUP_BODY_MAX = 4096
+_BLOCK_OPEN = re.compile(r"<!--BEGIN_OPEN-->.*?<!--END_OPEN-->", re.S)
+_BLOCK_CLOSED = re.compile(r"<!--BEGIN_CLOSED-->.*?<!--END_CLOSED-->", re.S)
 
 
 class ApiKeyMiddleware:
     """纯 ASGI 中间件：X-API-Key 请求头校验（额度拦截在 metering/limits.py 工具层）。
 
     规则:
+        - 公开路径 PUBLIC_PATHS（/signup）不校验，直接透传；
         - 有效 key 集合 = 环境变量 BIZDIG_API_KEYS（逗号分隔）∪
           metering SQLite 的 api_keys 表；两边都为空 → 全放行；
         - 集合非空 → 请求头 X-API-Key 命中任一 key 放行，否则 401；
@@ -51,6 +63,7 @@ class ApiKeyMiddleware:
     """
 
     HEADER_NAME = b"x-api-key"
+    PUBLIC_PATHS = frozenset({"/signup"})
 
     def __init__(self, app):
         self.app = app
@@ -70,6 +83,9 @@ class ApiKeyMiddleware:
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if scope.get("path") in self.PUBLIC_PATHS:
             await self.app(scope, receive, send)
             return
 
@@ -122,6 +138,34 @@ mcp = BizdigMCP(
     port=int(os.environ.get("BIZDIG_PORT", "8800")),
 )
 register_all_tools(mcp)
+
+
+def _signup_page() -> HTMLResponse:
+    """渲染申请页：按开关只保留"申请表单"或"未开放提示"其中一个区块。"""
+    html = _SIGNUP_PAGE.read_text(encoding="utf-8")
+    limit = limits.get_daily_limit()
+    html = html.replace("__DAILY_LIMIT__", "不限" if limit <= 0 else str(limit))
+    if signup.is_enabled():
+        html = _BLOCK_CLOSED.sub("", html)
+    else:
+        html = _BLOCK_OPEN.sub("", html)
+    return HTMLResponse(html)
+
+
+@mcp.custom_route("/signup", methods=["GET", "POST"], include_in_schema=False)
+async def signup_endpoint(request: Request) -> Response:
+    """公开路径：GET 返回申请页，POST 自助签发 Key（逻辑见 metering/signup.py）。"""
+    if request.method == "GET":
+        return _signup_page()
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > _SIGNUP_BODY_MAX:
+            return JSONResponse(
+                {"error": "invalid_request", "message": "请求体过大"}, status_code=400)
+    peer = request.client.host if request.client else None
+    status, payload = signup.issue(bytes(body), request.headers, peer)
+    return JSONResponse(payload, status_code=status)
 
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")

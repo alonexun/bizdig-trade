@@ -86,6 +86,10 @@ sudo chmod 600 .env
 | `BIZDIG_API_KEYS` | `X-API-Key` 白名单（逗号分隔）；**推荐留空**，改用下面命令生成 |
 | `BIZDIG_DAILY_LIMIT_PER_KEY` | 每免费 Key 每日工具调用上限，默认 20；**公共实例务必保持开启**（服务端共享单个 Comtrade key 的 450 次/日配额）；<=0 不限制 |
 | `BIZDIG_CACHE_DIR` | 运行时缓存目录（Comtrade 缓存 + 每日配额计数），默认 `data/cache/`，一般不改 |
+| `BIZDIG_SIGNUP_ENABLED` | 自助申请 API Key 总开关，默认关闭；公共实例设为 `1` 开放 `https://<域名>/signup` |
+| `BIZDIG_SIGNUP_IP_PER_DAY` | 同一 IP 每日申请上限，默认 3 |
+| `BIZDIG_SIGNUP_DAILY_CAP` | 全部用户每日申请总上限，默认 50 |
+| `BIZDIG_SIGNUP_URL` | 额度用完时返回给用户的申请/提额地址，如 `https://des-hy.com/signup`；不配则不提示 |
 
 生成首个 API Key（写入 SQLite 的 `api_keys` 表，自动具备鉴权效力，且被计量统计覆盖）：
 
@@ -97,6 +101,16 @@ sudo -u bizdig .venv/bin/python -m metering.gen_key "首个用户"
 
 > 鉴权规则：有效 key 集合 = `BIZDIG_API_KEYS` 环境变量 ∪ `api_keys` 表；两边都为空 = 完全不鉴权（公网部署务必至少生成一个 key）。
 > 额度规则：每免费 Key 每日默认 20 次工具调用（超出当日返回降级结果、UTC 0 点重置）；给自己/付费用户调大或设 `<=0` 放开。
+
+**按 Key 提额**（线下收款后给某个 Key 单独调高，不动全局默认，也不动该 Key 的标签）：
+
+```bash
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit 500   # 每日 500 次；0 = 不限
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit default  # 恢复默认
+sudo -u bizdig .venv/bin/python -m metering.gen_key "付费客户" --limit 500            # 新签发时就指定
+```
+
+> 提额要保守：服务端共享单个 Comtrade key 的 450 次/日软限，一个高额度 Key 的缓存未命中调用就可能吃光当日配额（超限工具降级不报错）。
 
 ## 5. systemd 安装、启动与防火墙
 
@@ -156,6 +170,14 @@ sudo nginx -t && sudo systemctl reload nginx
 > 已有证书的环境**无需**安装 certbot；certbot 只在"无证书"分支需要。
 > 两个分支启用站点后，均可顺手验证 80 跳转：`curl -I http://<域名>/mcp` 应返回 `301`。
 
+**域名根路径已被其他站点占用时（des-hy.com 现网即此情况）**：`https://des-hy.com/` 是公司官网（WordPress），站点配置是 `/etc/nginx/sites-enabled/des-hy.com.conf`，服务监听 **8810** 端口（`.env` 的 `BIZDIG_PORT=8810`，不是默认的 8800；8800 被同机的其他服务占用）。此时不要整份复制本仓库的站点配置，只把 `location /mcp`、`location = /signup`、`location = /icon.svg` 三段合并进那个 server 块的 `location /` 之前，`proxy_pass` 端口改为 8810，`location /` 保持原样：
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+`/signup` 段必须带 `proxy_set_header X-Real-IP $remote_addr;`——自助申请的防刷按这个头归桶，缺了会把所有用户算成同一个 IP。
+
 ## 7. 冒烟验证清单（部署完必做）
 
 以下 `<域名>`/`<key>` 替换为实际值。
@@ -207,7 +229,20 @@ sudo -u bizdig .venv/bin/python -m metering.stats
 预期：总调用 ≥ 1，按 Key 分布里出现 `<key>` 后 6 位与标签"首个用户"，按工具分布出现 `bt_hs_match`。
 > 注意：计量层记录的是 **bt_ 工具调用**，② 的 initialize 握手本身不产生记录——所以先做 ③（或在 WorkBuddy 里实际问一次"燃料电池出口东南亚怎么样？"）再看 ④。
 
-**⑤ 客户端接入**：按根 README「一、WorkBuddy 个人用户接入指引」配置地址 `https://<域名>/mcp` 与 `X-API-Key`，确认 6 个 `bt_` 工具可见。
+**⑤ 自助申请页与图标（公开路径，不带 Key）**
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://<域名>/signup       # 200；开启自助申请后页面含 signup-form
+curl -s -o /dev/null -w "%{http_code}\n" https://<域名>/icon.svg     # 200，Content-Type: image/svg+xml
+curl -s -X POST https://<域名>/signup -H "Content-Type: application/json" -d '{"contact":"smoke@example.com"}'
+# 开启时: {"api_key":"bt_...","daily_limit":20}    未开启时: 403 {"error":"signup_disabled"}
+curl -s -o /dev/null -w "%{http_code}\n" -X POST https://<域名>/mcp   # 无 Key 仍为 401
+```
+
+预期：`/signup` 与 `/icon.svg` 均 200，`/mcp` 无 Key 仍 401。返回 404 说明 nginx 还没合并这两个 location（见第 6 节）。
+冒烟签发的 Key 可事后用 `python -m metering.gen_key --key <Key> --limit default` 管理，或在库里直接删除。
+
+**⑥ 客户端接入**：按根 README「一、WorkBuddy 个人用户接入指引」配置地址 `https://<域名>/mcp` 与 `X-API-Key`，确认 6 个 `bt_` 工具可见。
 
 ## 8. 日常运维
 
@@ -251,7 +286,10 @@ sudo sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdi
 | **404 Not Found** | 路径不是 `/mcp`，或站点未启用/命中默认站点 | 客户端地址必须以 `/mcp` 结尾；确认 `sites-enabled` 软链存在、`nginx -t && systemctl reload nginx`；检查 `server_name` 是否与域名匹配 |
 | **SSE 断流 / 响应被截断 / 长时间无输出** | nginx 缓冲未关、读超时过短，或客户端侧缓冲 | 确认站点配置含 `proxy_buffering off`、`proxy_cache off`、`proxy_read/send_timeout 3600s`、`proxy_http_version 1.1` + `Connection ""`；验证用 `curl -N`；客户端保持 MCP 心跳 |
 | **401 无效的 X-API-Key** | 请求头未带 key、key 拼错，或 nginx 剥离了自定义头 | 核对客户端 `X-API-Key` 与第 4 步生成的 key；重新 `python -m metering.gen_key`；确认站点配置显式 `proxy_set_header X-API-Key $http_x_api_key;` |
+| **/signup 或 /icon.svg 返回 404** | nginx 缺对应 location，请求落到了同域名的其他站点 | 按第 6 节把 `location = /signup`、`location = /icon.svg` 合并进现网 server 块后 `nginx -t && systemctl reload nginx` |
+| **自助申请所有人同时 429** | nginx 没透传 `X-Real-IP`，所有用户被算成同一个 IP | `/signup` 段补上 `proxy_set_header X-Real-IP $remote_addr;` |
+| **工具返回 quota_exceeded** | 该 Key 当日免费额度用完（默认 20 次） | 属预期，UTC 0 点重置；付费用户用 `gen_key --key <Key> --limit N` 提额（第 4 节） |
 
 ## 10. v1.1 预留（计费上线）
 
-免费额度拦截已随 v1 上线（`BIZDIG_DAILY_LIMIT_PER_KEY`，见第 4 节）。v1.1 收费版在此之上叠加**支付与订阅**（兑换码/微信支付 → 按 Key 分档额度：Free 20 次/日、Pro 更高），部署拓扑完全不变：systemd 单元、nginx 配置、`.env` 变量、备份与更新流程全部沿用。上线时的动作仅是：`git pull` + `systemctl restart bizdig-trade`（见第 8 节更新流程）。
+免费额度拦截已随 v1 上线（`BIZDIG_DAILY_LIMIT_PER_KEY`，见第 4 节），自助申请与按 Key 提额已就绪。判断要不要做付费，看 `python -m metering.stats` 里的「免费额度撞顶信号」：有 Key 撞到免费上限（明细里带联系方式）说明存在提额需求。v1.1 收费版在此之上叠加**支付与订阅**（兑换码/微信支付 → 按 Key 分档额度：Free 20 次/日、Pro 更高），部署拓扑完全不变：systemd 单元、nginx 配置、`.env` 变量、备份与更新流程全部沿用。上线时的动作仅是：`git pull` + `systemctl restart bizdig-trade`（见第 8 节更新流程）。

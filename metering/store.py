@@ -2,11 +2,16 @@
 ================
 bizdig-trade 计量与观测层的存储（v1 免费版：只记录、不拦截）。
 
-两张表:
-    api_keys(key TEXT PRIMARY KEY, label TEXT, created_at TEXT)
+三张表:
+    api_keys(key TEXT PRIMARY KEY, label TEXT, created_at TEXT,
+             daily_limit INTEGER NULL, source TEXT, contact TEXT NULL)
     call_log(id INTEGER PK AUTOINCREMENT, ts TEXT, api_key TEXT, tool TEXT,
              duration_ms REAL, cache_hit INTEGER NULL,
              comtrade_calls INTEGER DEFAULT 0, ok INTEGER, err TEXT NULL)
+    signup_log(id INTEGER PK AUTOINCREMENT, ts TEXT, ip TEXT, api_key TEXT)
+
+api_keys 的 daily_limit / source / contact 三列为后加列：旧库缺列时由
+``_migrate()`` 幂等补齐（PRAGMA table_info 检查后 ALTER TABLE）。
 
 线程安全策略: 每次操作新建 sqlite3 连接、用完即关——避免跨线程复用连接
 （check_same_thread）问题，天然线程安全；timeout=10s 兜底并发写时的
@@ -47,7 +52,21 @@ CREATE TABLE IF NOT EXISTS call_log(
     err             TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_call_log_ts ON call_log(ts);
+CREATE TABLE IF NOT EXISTS signup_log(
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        TEXT,
+    ip        TEXT,
+    api_key   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_signup_log_ts ON signup_log(ts);
 """
+
+# api_keys 的演进列（列名 → 声明）。daily_limit 为 NULL 表示跟随全局默认。
+_API_KEY_COLUMNS = {
+    "daily_limit": "INTEGER NULL",
+    "source": "TEXT",
+    "contact": "TEXT NULL",
+}
 
 
 def set_db_path(path) -> None:
@@ -72,6 +91,7 @@ def connect():
     conn = sqlite3.connect(str(path), timeout=10)
     try:
         conn.executescript(_SCHEMA)
+        _migrate_api_keys(conn)
         yield conn
         conn.commit()
     except BaseException:
@@ -81,16 +101,67 @@ def connect():
         conn.close()
 
 
+def _migrate_api_keys(conn: sqlite3.Connection) -> None:
+    """给旧库的 api_keys 表补齐后加的列；已是新结构时无操作。"""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    for column, decl in _API_KEY_COLUMNS.items():
+        if column not in existing:
+            try:
+                conn.execute(f"ALTER TABLE api_keys ADD COLUMN {column} {decl}")
+            except sqlite3.OperationalError as exc:
+                # 服务与 CLI 同时首启时另一进程可能已补过该列
+                if "duplicate column" not in str(exc).lower():
+                    raise
+
+
 # ── api_keys 表 ──
 
-def insert_api_key(key: str, label: str) -> None:
-    """写入一个 key（key 冲突时 REPLACE，标签/时间刷新）。"""
+def insert_api_key(key: str, label: str, source: str = "gen_key",
+                   contact: str | None = None,
+                   daily_limit: int | None = None) -> None:
+    """写入一个 key（key 冲突时 REPLACE，标签/时间/限额刷新）。"""
     with connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO api_keys(key, label, created_at) "
-            "VALUES (?, ?, ?)",
-            (key, label, _utc_now_iso()),
+            "INSERT OR REPLACE INTO api_keys(key, label, created_at, "
+            "daily_limit, source, contact) VALUES (?, ?, ?, ?, ?, ?)",
+            (key, label, _utc_now_iso(), daily_limit, source, contact),
         )
+
+
+def set_daily_limit(key: str, limit: int | None) -> bool:
+    """设置某个 key 的每日限额（None = 清除覆盖，回到全局默认）。
+
+    只改 daily_limit，不动标签/创建时间/联系方式。key 不存在时返回 False。
+    """
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE api_keys SET daily_limit = ? WHERE key = ?",
+            (limit, key))
+    return cursor.rowcount > 0
+
+
+def get_key_meta(key: str) -> dict | None:
+    """返回某个 key 的完整记录；不存在返回 None。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT key, label, created_at, daily_limit, source, contact "
+            "FROM api_keys WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    return {"key": row[0], "label": row[1] or "", "created_at": row[2] or "",
+            "daily_limit": row[3], "source": row[4] or "gen_key",
+            "contact": row[5]}
+
+
+def get_all_key_meta() -> list[dict]:
+    """返回全部 key 的完整记录（含 daily_limit / contact），按创建时间升序。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT key, label, created_at, daily_limit, source, contact "
+            "FROM api_keys ORDER BY created_at").fetchall()
+    return [{"key": r[0], "label": r[1] or "", "created_at": r[2] or "",
+             "daily_limit": r[3], "source": r[4] or "gen_key",
+             "contact": r[5]} for r in rows]
 
 
 def get_all_keys() -> list[tuple[str, str, str]]:
@@ -156,3 +227,26 @@ def fetch_calls(date_from: str | None = None,
     keys = ("id", "ts", "api_key", "tool", "duration_ms", "cache_hit",
             "comtrade_calls", "ok", "err")
     return [dict(zip(keys, r)) for r in rows]
+
+
+# ── signup_log 表 ──
+
+def insert_signup(ip: str, api_key: str) -> None:
+    """记录一次自助申请成功签发（供单 IP 日限与全局日上限计数）。"""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO signup_log(ts, ip, api_key) VALUES (?, ?, ?)",
+            (_utc_now_iso(), ip, api_key))
+
+
+def count_signups_today(ip: str | None = None) -> int:
+    """当日（UTC）自助申请次数；给 ip 时只数该 IP，否则数全局。"""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    sql = "SELECT COUNT(*) FROM signup_log WHERE substr(ts, 1, 10) = ?"
+    params: list = [today]
+    if ip is not None:
+        sql += " AND ip = ?"
+        params.append(ip)
+    with connect() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return int(row[0]) if row else 0

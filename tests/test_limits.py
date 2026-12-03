@@ -101,6 +101,56 @@ def test_apply_quota_doc(monkeypatch):
     limits.apply_quota_doc(doc_tool)
     assert "原描述" in doc_tool.__doc__
     assert "每日 7 次" in doc_tool.__doc__
+    assert "默认额度" in doc_tool.__doc__      # 标明是默认值，可按 Key 调整
+
+
+def test_per_key_limit_overrides_default(monkeypatch):
+    """Key 自己的 daily_limit 优先于全局默认，quota.daily_limit 返回实际值。"""
+    monkeypatch.setenv("BIZDIG_DAILY_LIMIT_PER_KEY", "2")
+    key = "bt_testkey_upgraded00000000000000000000"
+    store.insert_api_key(key, "paid", daily_limit=4)
+    instrument.set_api_key(key)
+    tool = limits.limit_tool(instrument.instrument_tool(_echo_tool), "bt_echo")
+
+    for _ in range(4):
+        r = tool()
+        assert "degraded" not in r and r["quota"]["daily_limit"] == 4
+    r5 = tool()                               # 第 5 次按该 Key 的 4 次拦截
+    assert r5["degraded"] is True and r5["quota"]["daily_limit"] == 4
+
+
+def test_per_key_zero_means_unlimited_only_for_that_key(monkeypatch):
+    """daily_limit=0 的 Key 不限；未设的 Key 仍按全局默认。"""
+    monkeypatch.setenv("BIZDIG_DAILY_LIMIT_PER_KEY", "2")
+    unlimited = "bt_testkey_unlimited000000000000000000"
+    plain = "bt_testkey_plain00000000000000000000000"
+    store.insert_api_key(unlimited, "vip", daily_limit=0)
+    store.insert_api_key(plain, "free")
+    tool = limits.limit_tool(instrument.instrument_tool(_echo_tool), "bt_echo")
+
+    instrument.set_api_key(unlimited)
+    for _ in range(5):
+        assert "quota" not in tool()
+
+    instrument.set_api_key(plain)
+    tool(); tool()
+    assert tool()["degraded"] is True
+
+
+def test_signup_url_in_quota_messages(monkeypatch):
+    """配置 BIZDIG_SIGNUP_URL → 首次提示与超限消息带地址；未配置 → 不带。"""
+    monkeypatch.setenv("BIZDIG_DAILY_LIMIT_PER_KEY", "1")
+    monkeypatch.setenv("BIZDIG_SIGNUP_URL", "https://des-hy.com/signup")
+    key = "bt_testkey_signupurl000000000000000000"
+    store.insert_api_key(key, "msg-test")
+    instrument.set_api_key(key)
+    tool = limits.limit_tool(instrument.instrument_tool(_echo_tool), "bt_echo")
+
+    assert "https://des-hy.com/signup" in tool()["quota"]["notice"]
+    assert "https://des-hy.com/signup" in tool()["message"]
+
+    monkeypatch.delenv("BIZDIG_SIGNUP_URL")
+    assert "des-hy.com" not in tool()["message"]
 
 
 # ── Comtrade 配额持久化 ──

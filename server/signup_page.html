@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BizDig 贸易分析 · 申请 API Key</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1f2933; --muted:#5b6770; --line:#d9e0e6; --bg:#f6f8fa; --card:#ffffff; --accent:#0b5cad; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6edf3; --muted:#9aa7b1; --line:#303840; --bg:#0f1418; --card:#161c21; --accent:#6cb0ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:40px 20px 64px; }
+  h1 { font-size:26px; line-height:1.3; margin:0 0 6px; }
+  h2 { font-size:18px; margin:32px 0 10px; }
+  p, li { color:var(--muted); margin:8px 0; }
+  .lead { font-size:17px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:22px 24px; margin-top:16px; }
+  code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:14px; background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:1px 6px; word-break:break-all; }
+  table { border-collapse:collapse; width:100%; font-size:15px; }
+  td { padding:6px 8px 6px 0; vertical-align:top; border-bottom:1px solid var(--line); }
+  td:first-child { color:var(--muted); white-space:nowrap; width:7em; }
+  label { display:block; font-size:14px; color:var(--muted); margin-bottom:6px; }
+  input[type=text] { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  button { font:inherit; padding:10px 18px; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; margin-top:12px; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  .notice { border-left:3px solid var(--accent); padding-left:12px; }
+  .status { min-height:1.5em; font-size:14px; margin-top:8px; }
+  .key { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:16px; word-break:break-all; user-select:all; }
+  [hidden] { display:none !important; }
+  footer { margin-top:40px; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BizDig 贸易分析</h1>
+  <p class="lead">中国外贸出口分析的 MCP 工具服务：HS 编码匹配、出口市场筛选、贸易趋势、双边进口额、产业集群与结论交叉验证。</p>
+  <p>数据来自 UN Comtrade 官方统计与世界银行 WDI。全部工具只读，不写入、不修改任何外部数据，不含大模型调用。</p>
+
+  <h2>接入方式</h2>
+  <div class="card">
+    <table>
+      <tr><td>传输类型</td><td>Streamable HTTP</td></tr>
+      <tr><td>服务地址</td><td><code id="mcp-address"></code></td></tr>
+      <tr><td>请求头</td><td><code>X-API-Key: &lt;你的 Key&gt;</code></td></tr>
+      <tr><td>工具数量</td><td>6 个（<code>bt_</code> 前缀）</td></tr>
+    </table>
+    <p>支持 MCP Streamable HTTP 的宿主均可接入，例如 WorkBuddy、DeepSeek Harness。</p>
+  </div>
+
+  <h2>免费额度</h2>
+  <p>每个 API Key 每日 <strong>__DAILY_LIMIT__</strong> 次工具调用，超出后当日返回降级结果，UTC 0 点自动重置。如需更高额度，请在申请时留下联系方式，我们会主动联系。</p>
+
+  <h2>申请 API Key</h2>
+  <!--BEGIN_OPEN-->
+  <div class="card">
+    <form id="signup-form">
+      <label for="contact">联系方式（选填，邮箱或微信）</label>
+      <input id="contact" type="text" maxlength="100" autocomplete="off" placeholder="留联系方式便于后续沟通提额">
+      <button type="submit">申请</button>
+      <div class="status" id="status"></div>
+    </form>
+    <div class="card" id="result" hidden>
+      <p class="notice">你的 API Key 只显示这一次，请立即保存。</p>
+      <p class="key" id="key-value"></p>
+      <button type="button" class="secondary" id="copy">复制 Key</button>
+    </div>
+  </div>
+  <!--END_OPEN-->
+  <!--BEGIN_CLOSED-->
+  <div class="card notice">自助申请暂未开放。如需 API Key，请通过 <a href="https://github.com/alonexun/bizdig-trade">项目仓库</a> 联系服务方，或自行部署。</div>
+  <!--END_CLOSED-->
+
+  <footer>
+    <p>开源仓库：<a href="https://github.com/alonexun/bizdig-trade">github.com/alonexun/bizdig-trade</a>（Apache-2.0，可自行部署并自定额度）。服务端仅记录调用次数与工具名用于配额管理，不记录对话内容。</p>
+  </footer>
+</main>
+<script>
+(function () {
+  document.getElementById("mcp-address").textContent = location.origin + "/mcp";
+  var form = document.getElementById("signup-form");
+  if (!form) return;
+  var status = document.getElementById("status");
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var contact = document.getElementById("contact").value.trim();
+    status.textContent = "正在申请…";
+    fetch("/signup", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({contact: contact})
+    }).then(function (r) {
+      return r.json().then(function (data) { return r.ok ? data : Promise.reject(data); });
+    }).then(function (data) {
+      document.getElementById("key-value").textContent = data.api_key;
+      form.hidden = true;
+      document.getElementById("result").hidden = false;
+    }).catch(function (data) {
+      status.textContent = (data && data.message) || "申请失败，请稍后重试";
+    });
+  });
+
+  document.getElementById("copy").addEventListener("click", function () {
+    var key = document.getElementById("key-value").textContent;
+    var done = function () { this.textContent = "已复制"; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(key).then(done.bind(this));
+    }
+  });
+})();
+</script>
+</body>
+</html>

@@ -8,7 +8,9 @@
     - 日调用量（按 ts 前 10 位分组）
     - 缓存命中率（仅统计 cache_hit 可判定的行，即返回带 data_source 的工具）
     - Comtrade 总消耗（SUM(comtrade_calls)）
-    - 按 Key 分布（key 后 6 位 + 标签 + 次数；anonymous 单独标注未认证）
+    - 按 Key 分布（key 后 6 位 + 标签 + 次数；anonymous 单独标注未认证；
+      设了独立限额的 Key 标注限额）
+    - 免费额度撞顶信号（撞顶 Key 数、超限尝试次数、含联系方式的明细）
     - 按工具分布
 
 --from/--to 为闭区间（YYYY-MM-DD），可只给一端；库不存在/无数据时输出 0。
@@ -60,6 +62,7 @@ def build_report(date_from: str | None = None,
 
     # 按 Key 分布（key 后 6 位 + 标签 + 次数）
     label_map = {k[0]: k[1] for k in store.get_all_keys()}
+    meta_map = {m["key"]: m for m in store.get_all_key_meta()}
     by_key: dict[str, int] = {}
     for c in calls:
         by_key[c["api_key"] or _KEY_ANONYMOUS] = \
@@ -70,7 +73,42 @@ def build_report(date_from: str | None = None,
         for api_key, n in sorted(by_key.items(), key=lambda x: -x[1]):
             label = label_map.get(api_key, "未认证" if api_key == _KEY_ANONYMOUS
                                   else "（表外 key）")
-            lines.append(f"  …{api_key[-6:]}  [{label}]  {n:>6} 次")
+            line = f"  …{api_key[-6:]}  [{label}]  {n:>6} 次"
+            limit = meta_map.get(api_key, {}).get("daily_limit")
+            if limit is not None:
+                line += f"（限额 {'不限' if limit <= 0 else limit}）"
+            lines.append(line)
+    else:
+        lines.append("  （无）")
+
+    # 免费额度撞顶信号：有 Key 撞到免费上限 = 存在提额/付费需求
+    exceeded = [c for c in calls if str(c["err"] or "").startswith("quota_exceeded")]
+    ex_by_key: dict[str, int] = {}
+    ok_by_key: dict[str, int] = {}
+    for c in calls:
+        bucket = c["api_key"] or _KEY_ANONYMOUS
+        if c["ok"]:
+            ok_by_key[bucket] = ok_by_key.get(bucket, 0) + 1
+    for c in exceeded:
+        bucket = c["api_key"] or _KEY_ANONYMOUS
+        ex_by_key[bucket] = ex_by_key.get(bucket, 0) + 1
+    anon_exceeded = ex_by_key.pop(_KEY_ANONYMOUS, 0)
+    lines.append("")
+    lines.append("── 免费额度撞顶信号 ──")
+    summary = f"撞顶 Key 数: {len(ex_by_key)} 个 | 超限尝试: {len(exceeded)} 次"
+    if anon_exceeded:
+        summary += f"（anonymous 共享桶 {anon_exceeded} 次，未计入 Key 数）"
+    lines.append(summary)
+    if ex_by_key:
+        for api_key, n in sorted(ex_by_key.items(), key=lambda x: -x[1]):
+            meta = meta_map.get(api_key, {})
+            limit = meta.get("daily_limit")
+            limit_txt = "默认" if limit is None else ("不限" if limit <= 0 else str(limit))
+            contact = f"  联系方式: {meta['contact']}" if meta.get("contact") else ""
+            lines.append(
+                f"  …{api_key[-6:]}  [{label_map.get(api_key, '（表外 key）')}]  "
+                f"超限 {n} 次 / 成功 {ok_by_key.get(api_key, 0)} 次 / "
+                f"限额 {limit_txt}{contact}")
     else:
         lines.append("  （无）")
 
