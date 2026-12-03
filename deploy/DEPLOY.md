@@ -264,6 +264,24 @@ sudo systemctl restart bizdig-trade
 systemctl status bizdig-trade --no-pager                   # 确认拉起
 ```
 
+> **服务器拉不动 GitHub 时**：这台机器访问 GitHub 常见 `GnuTLS recv error (-110): The TLS connection was non-properly terminated`。改用 git bundle 经 SSH 送过去，提交号与远端完全一致：
+>
+> ```powershell
+> # 本机（项目根目录）
+> git bundle create $env:TEMP\bt.bundle <服务器当前提交>..main
+> scp $env:TEMP\bt.bundle xinolyn-ops:/tmp/bt.bundle
+> ssh xinolyn-ops
+> ```
+>
+> ```bash
+> # 服务器
+> sudo chown bizdig:bizdig /tmp/bt.bundle
+> sudo -u bizdig git -C /opt/bizdig-trade pull --ff-only /tmp/bt.bundle main
+> sudo -u bizdig git -C /opt/bizdig-trade update-ref refs/remotes/origin/main "$(sudo -u bizdig git -C /opt/bizdig-trade rev-parse HEAD)"
+> ```
+>
+> 现网实际布局：SSH 别名 `xinolyn-ops`（`~/.ssh/config`），部署目录 `/opt/bizdig-trade`，站点配置 `/etc/nginx/sites-enabled/des-hy.com.conf`，服务端口 **8810**。
+
 **备份数据（`data/` 下的 SQLite，含 key 表与用量记录）：**
 
 ```bash
