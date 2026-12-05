@@ -120,7 +120,6 @@ def match_hs_code(keyword: str) -> list[dict]:
     CN_TO_EN: dict[str, list[str]] = {
         "光伏": ["solar", "photovoltaic", "cell", "module", "panel", "silicon"],
         "太阳能": ["solar", "photovoltaic", "cell", "module", "panel"],
-        "燃料电池": ["sofcs", "mcfcs", "pafcs", "dmfcs", "afcs"],
         "锂电池": ["lithium", "battery", "accumulator", "ion"],
         "锂离子": ["lithium", "battery", "accumulator", "ion"],
         "电池": ["battery", "accumulator", "cell", "electric"],
@@ -198,8 +197,151 @@ def match_hs_code(keyword: str) -> list[dict]:
                 "score": score,
             })
 
+    # ── 中国税则中文品名匹配（俗称不在 HS 英文条文里时，靠税则品名命中）──
+    if not re.search(r"\d{4,}", keyword):
+        tariff_results = match_tariff(keyword)
+        best_tariff = max((r["score"] for r in tariff_results), default=0)
+        # 税则品名是官方名称，语义通道（词表映射的英文子串）只在得分更高时才保留
+        results = [r for r in results if r["score"] > best_tariff]
+        merged = {r["hscode"]: r for r in results}
+        for r in tariff_results:
+            old = merged.get(r["hscode"])
+            if old is None or r["score"] > old.get("score", 0):
+                merged[r["hscode"]] = r
+        results = list(merged.values())
+
     results.sort(key=lambda x: -x["score"])
     return results[:20]
+
+
+def _tariff_name_score(keyword: str, name: str) -> int:
+    """关键词与税则品名的贴近程度（0-18）：
+
+    完全一致 18 > 品名包含关键词 15（"燃料电池"对"输出功率≤750瓦的燃料电池"）
+    > 关键词与品名大部分重合 10+8*占比（"氢燃料电池"对"…的燃料电池"得 16，
+    "氢能"对品名"氢"得 14）> 关键词各字按顺序出现在品名中 10（"锂电池"对
+    "锂离子蓄电池"）> 不匹配 0。
+    """
+    if keyword == name:
+        return 18
+    if keyword in name:
+        return 15
+    if name in keyword and (len(name) >= 2 or (len(name) == 1 and len(keyword) <= 2 and name != "其他")):
+        return 10 + round(8 * len(name) / len(keyword))
+    # 关键词与品名的最长公共子串需覆盖关键词的 75% 以上
+    common = 0
+    for i in range(len(keyword)):
+        for j in range(len(keyword), i + common, -1):
+            if keyword[i:j] in name:
+                common = j - i
+                break
+    if common >= 2 and common / len(keyword) >= 0.75:
+        return 10 + round(8 * common / len(keyword))
+    pos = -1
+    for ch in keyword:
+        pos = name.find(ch, pos + 1)
+        if pos < 0:
+            return 0
+    return 10 if len(keyword) >= 2 else 0
+
+
+def match_tariff(keyword: str) -> list[dict]:
+    """中国税则中文品名匹配：关键词比对税则号列品名、10 位商品编号品名及品目条文。
+
+    依赖 data/export/cn_tariff.json（python -m tools.build_cn_tariff 生成）；
+    字典缺失或关键词为空时返回空列表。
+    """
+    kw = normalize_keyword(keyword).replace(" ", "")
+    hs_dict = _load_dict("hs_code_dict")
+    results = []
+    for code, entry in _load_dict("cn_tariff").get("hs6", {}).items():
+        best = None
+        names = [(n, n, "10位商品编号品名") for n in entry.get("codes10", {}).values()]
+        names += [(ln["path"] + ln["name"], ln["name"], "税则号列品名") for ln in entry.get("lines", [])]
+        names += [(n, n, "暂定税率商品名称") for n in entry.get("ex_names", [])]
+        names.append((entry.get("heading_name", ""),) * 2 + ("品目条文",))
+        for raw, leaf, kind in names:
+            name = normalize_keyword(raw).replace(" ", "")
+            score = _tariff_name_score(kw, name) if name else 0
+            # 同分时优先以关键词（或其末 4 字）结尾的品名（如"…的燃料电池"是商品本身，
+            # "燃料电池用碳电极片"只是其零件），其次取末级品名更短的
+            head = kw[-min(4, len(kw)):]
+            key = (score, name.endswith(head), -len(normalize_keyword(leaf).replace(" ", "")))
+            if score and (best is None or key > best[0]):
+                best = (key, name, raw, kind)
+        if best:
+            hs = hs_dict.get(code, {})
+            results.append({
+                "hscode": code,
+                "product_en": hs.get("product_en", ""),
+                "section": hs.get("section", ""),
+                "section_name_cn": hs.get("section_name_cn", ""),
+                "score": best[0][0],
+                "source": "tariff",
+                "cn_name": best[2],
+                "cn_kind": best[3],
+                "_rank": (-best[0][0], not best[0][1], -best[0][2]),
+            })
+    results.sort(key=lambda r: (r["_rank"], r["hscode"]))
+    for r in results:
+        r.pop("_rank")
+    return results[:20]
+
+
+def tariff_hs6_name(hs_code: str) -> str:
+    """HS6 在中国税则中的中文品名摘要（号列品名去重后拼接），无税则数据时返回空串。"""
+    entry = _load_dict("cn_tariff").get("hs6", {}).get((hs_code or "")[:6])
+    if not entry:
+        return ""
+    names = []
+    for ln in entry.get("lines", []):
+        if ln["path"] + ln["name"] not in names:
+            names.append(ln["path"] + ln["name"])
+    return "；".join(names[:3]) if names else entry.get("heading_name", "")
+
+
+def browse_tariff(chapter: str = "", heading: str | None = None) -> dict:
+    """按层级浏览中国税则品名：章节列表 → 某章的品目列表 → 某品目下的 HS6 子目。
+
+    chapter 为空时返回章节列表；给出章节（2 位码或中文数字，如 "85"、"第八十五章"）时
+    返回该章品目列表；再给出 4 位 heading 时返回该品目下各 HS6 的税则号列与 10 位商品编号品名。
+    """
+    tariff = _load_dict("cn_tariff")
+    chapters = tariff.get("chapters", {})
+    hs6_map = tariff.get("hs6", {})
+    listing = [{"章节": c, "章名": v["title"], "品目数": len(v["headings"])} for c, v in sorted(chapters.items())]
+    if not chapters:
+        return {"章节列表": [], "说明": "未找到税则字典 cn_tariff.json，请先运行 python -m tools.build_cn_tariff"}
+    ch = normalize_keyword(chapter or "")
+    match = None
+    if ch:
+        for c, v in chapters.items():
+            if ch in (c, c.lstrip("0")) or ch in v["title"]:
+                match = c
+                break
+    if not ch:
+        return {"章节列表": listing, "说明": "请先选择章节（传 chapter，如 \"85\"），再逐层缩小到品目和子目"}
+    if match is None:
+        return {"章节列表": listing, "说明": f"未找到章节“{chapter}”，请从章节列表中重新选择"}
+    headings = chapters[match]["headings"]
+    if not heading:
+        items = []
+        for h in headings:
+            name = next((e.get("heading_name", "") for c, e in hs6_map.items() if c.startswith(h)), "")
+            items.append({"品目": h, "品名": name, "子目数": sum(c.startswith(h) for c in hs6_map)})
+        return {"章节": match, "章名": chapters[match]["title"], "品目列表": items,
+                "说明": "选定品目后传入 heading（如 \"8507\"）查看其下各 HS6 子目"}
+    h4 = re.sub(r"\D", "", heading)[:4]
+    if h4 not in headings:
+        return {"章节": match, "章名": chapters[match]["title"], "说明": f"品目“{heading}”不在第 {match} 章，请从该章品目中选择"}
+    subs = []
+    for code in sorted(c for c in hs6_map if c.startswith(h4)):
+        e = hs6_map[code]
+        subs.append({"hs_code": code, "品目条文": e.get("heading_name", ""),
+                     "税则号列品名": [ln["path"] + ln["name"] for ln in e.get("lines", [])],
+                     "10位商品编号品名": e.get("codes10", {})})
+    return {"章节": match, "章名": chapters[match]["title"], "品目": h4, "品名": subs[0]["品目条文"] if subs else "",
+            "子目列表": subs, "说明": "选定后把 hs_code 传给其他工具；拿不准时把品名展示给用户确认"}
 
 
 def classify_industry(hs_matches: list[dict]) -> dict:

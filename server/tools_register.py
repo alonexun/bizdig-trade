@@ -1,10 +1,11 @@
 """bizdig-trade MCP 工具注册层
 ============================
-6 个确定性工具（bt_*），逻辑全部委托 tools/ 包已有函数，本层只做薄封装：
+7 个确定性工具（bt_*），逻辑全部委托 tools/ 包已有函数，本层只做薄封装：
 参数校验、中文可读返回结构、Comtrade 配额软限降级（degraded: true，不抛异常）。
 
 底层委托关系：
-  bt_hs_match      -> export_compute.match_hs_code
+  bt_hs_match      -> export_compute.match_hs_code / match_tariff / tariff_hs6_name
+  bt_hs_browse     -> export_compute.browse_tariff
   bt_market_screen -> export_compute.pre_filter_markets / analyze_lifecycle_trend
   bt_trade_curves  -> export_compute.analyze_lifecycle_trend + comtrade_client.fetch_lifecycle_batch
   bt_bilateral     -> comtrade_client.fetch_bilateral_from_china
@@ -26,6 +27,7 @@ from tools.export_compute import (
     _calc_growth_rate,
     _load_dict,
     analyze_lifecycle_trend,
+    browse_tariff,
     classify_industry,
     compute_cluster_stats,
     compute_confidence,
@@ -33,6 +35,7 @@ from tools.export_compute import (
     match_hs_code,
     match_industrial_parks,
     pre_filter_markets,
+    tariff_hs6_name,
     validate_merchants,
 )
 
@@ -42,25 +45,29 @@ from tools.export_compute import (
 # ═══════════════════════════════════════════
 
 def bt_hs_match(keyword: str) -> dict:
-    """HS 编码匹配：中文/英文产品关键词 → HS 编码列表（双通道匹配）。
+    """HS 编码匹配：中文/英文产品关键词 → HS 编码列表（字面 / 税则 / 语义三通道匹配）。
 
     参数:
-        keyword: 产品关键词。支持中文（如"锂电池"、"光伏"）、英文（如
+        keyword: 产品关键词。支持中文（如"锂电池"、"燃料电池"）、英文（如
                  "lithium battery"），或直接输入 4/6 位 HS 编码（如
                  "8507"、"850760"）。
 
     返回示例:
         {"关键词": "锂电池", "匹配数量": 3, "匹配结果": [
              {"hs_code": "850760", "描述": "Lithium-ion accumulators",
-              "章节": "第X类 机电设备", "置信度": 0.75,
-              "匹配通道": "语义", "匹配得分": 15}],
+              "税则品名": "铅酸蓄电池…；锂离子蓄电池", "章节": "第X类 机电设备",
+              "置信度": 0.75, "置信等级": "高", "匹配通道": "税则",
+              "匹配依据": "10位商品编号品名：锂离子蓄电池", "匹配得分": 15}],
          "建议": []}
 
     说明:
-        - 匹配通道 "字面" = 输入中显式包含 HS 编码；"语义" = 关键词词义匹配
-          （中文经内置词表映射为英文检索词后子串匹配）。
-        - 置信度 = min(0.99, 匹配得分/20)，纯确定性打分。
+        - 匹配通道 "字面" = 输入中显式包含 HS 编码；"税则" = 关键词命中中国
+          《进出口税则》的中文品名（税则号列品名或 10 位海关商品编号品名）；
+          "语义" = 关键词词义匹配（中文经内置词表映射为英文检索词后子串匹配）。
+        - 置信度 = min(0.99, 匹配得分/20)，纯确定性打分；置信等级：
+          >=0.75 高 / >=0.5 中 / 其余 低。
         - 无匹配时不报错：匹配结果为空列表，并在"建议"中给出改写建议。
+        - 仍无法确定时，调用 bt_hs_browse 按章节逐层查看税则品名。
     """
     kw = (keyword or "").strip()
     matches = match_hs_code(kw) if kw else []
@@ -68,16 +75,27 @@ def bt_hs_match(keyword: str) -> dict:
     结果 = []
     for m in matches:
         source = str(m.get("source", ""))
-        通道 = "字面" if source.startswith("explicit") else "语义"
+        if source.startswith("explicit"):
+            通道 = "字面"
+        elif source == "tariff":
+            通道 = "税则"
+        else:
+            通道 = "语义"
         得分 = m.get("score", 0)
-        结果.append({
+        置信度 = round(min(0.99, 得分 / 20), 2)
+        item = {
             "hs_code": m.get("hscode", ""),
             "描述": m.get("product_en", ""),
+            "税则品名": tariff_hs6_name(m.get("hscode", "")),
             "章节": m.get("section_name_cn", ""),
-            "置信度": round(min(0.99, 得分 / 20), 2),
+            "置信度": 置信度,
+            "置信等级": "高" if 置信度 >= 0.75 else ("中" if 置信度 >= 0.5 else "低"),
             "匹配通道": 通道,
             "匹配得分": 得分,
-        })
+        }
+        if 通道 == "税则":
+            item["匹配依据"] = f"{m.get('cn_kind', '')}：{m.get('cn_name', '')}"
+        结果.append(item)
 
     建议 = []
     if not 结果:
@@ -85,10 +103,36 @@ def bt_hs_match(keyword: str) -> dict:
             "未匹配到任何 HS 编码，建议：",
             "1) 换用更通用的中文行业词（如 锂电池→电池、光伏→太阳能）",
             "2) 使用英文产品关键词（如 lithium battery）",
-            "3) 直接输入 4 位或 6 位 HS 编码（如 8507 / 850760）",
+            "3) 调用 bt_hs_browse 按章节逐层查看税则中文品名（先传章节如 85，再传品目如 8507）",
+            "4) 直接输入 4 位或 6 位 HS 编码（如 8507 / 850760）",
         ]
+    elif 结果[0]["置信度"] < 0.5:
+        建议 = ["匹配置信度低：请核对各结果的“税则品名”，或调用 bt_hs_browse 按章节逐层查看税则品名后再确定编码"]
 
     return {"关键词": kw, "匹配数量": len(结果), "匹配结果": 结果, "建议": 建议}
+
+
+def bt_hs_browse(chapter: str = "", heading: str | None = None) -> dict:
+    """按层级浏览中国《进出口税则》中文品名，用于关键词未命中时由 Agent 逐层比对。
+
+    参数:
+        chapter: 章节标识，2 位章节码（如 "85"）或中文（如 "第八十五章"）。
+                 为空时返回全部章节列表。
+        heading: 可选，4 位品目号（如 "8507"）。不传时返回该章全部品目；
+                 传入时返回该品目下各 HS6 子目的税则号列品名与 10 位商品编号品名。
+
+    返回示例:
+        {"章节": "85", "章名": "第八十五章 电机、电气设备…", "品目": "8507",
+         "品名": "蓄电池，包括隔板…：", "子目列表": [
+             {"hs_code": "850760", "品目条文": "蓄电池，包括隔板…：",
+              "税则号列品名": ["锂离子蓄电池"], "10位商品编号品名": {"8507600010": "锂离子蓄电池"}}],
+         "说明": "选定后把 hs_code 传给其他工具；拿不准时把品名展示给用户确认"}
+
+    说明:
+        - 典型用法：先不传参取章节列表 → 传 chapter 取品目列表 → 再传 heading
+          取子目列表，逐层缩小范围，最后把选定的 hs_code 传给其他 bt_ 工具。
+    """
+    return browse_tariff(chapter, heading)
 
 
 # ═══════════════════════════════════════════
@@ -459,6 +503,7 @@ def bt_validate(hs_code: str, country: str, metrics: dict) -> dict:
 
 _BT_TOOLS = (
     bt_hs_match,
+    bt_hs_browse,
     bt_market_screen,
     bt_trade_curves,
     bt_bilateral,
@@ -468,7 +513,7 @@ _BT_TOOLS = (
 
 
 def register_all_tools(mcp_instance) -> list:
-    """把 6 个 bt_ 工具注册到 FastMCP 实例，返回注册后的工具列表。
+    """把 7 个 bt_ 工具注册到 FastMCP 实例，返回注册后的工具列表。
 
     包装链（外→内）: limit_tool → instrument_tool → 原函数
       - limit_tool: 每 API Key 每日免费额度拦截（metering/limits.py），

@@ -7,7 +7,8 @@
 覆盖:
   1. 服务器配置（name / host / port / streamable_http_path）
   2. 工具注册完整性（6 个 bt_* + docstring 描述非空）
-  3. bt_hs_match：中文/显式编码/无匹配（空列表+建议）
+  3. bt_hs_match：中文/显式编码/税则通道（燃料电池）/无税则字典回退/无匹配（空列表+建议）
+     bt_hs_browse：章节列表 → 品目列表 → HS6 子目逐层收窄
   4. bt_market_screen：默认/区域筛选/GDP 门槛空市场/未知区域
   5. bt_trade_curves：缓存命中 0 配额、实时拉取、软限降级、配额异常、无 key
   6. bt_bilateral：mock 成功、未知国家、软限降级、无 key
@@ -66,7 +67,7 @@ def test_list_tools_registers_all_six():
             return {t.name: t.description for t in resp.tools}
 
     tools = anyio.run(_run)
-    expected = {"bt_hs_match", "bt_market_screen", "bt_trade_curves",
+    expected = {"bt_hs_match", "bt_hs_browse", "bt_market_screen", "bt_trade_curves",
                 "bt_bilateral", "bt_industry_map", "bt_validate"}
     assert expected.issubset(tools)
     for name, desc in tools.items():
@@ -82,8 +83,57 @@ def test_bt_hs_match_chinese_keyword():
     first = r["匹配结果"][0]
     assert first["hs_code"]
     assert 0 <= first["置信度"] <= 0.99
-    assert first["匹配通道"] in ("字面", "语义")
+    assert first["匹配通道"] in ("字面", "税则", "语义")
     assert r["建议"] == []
+
+
+def test_bt_hs_match_tariff_channel_fuel_cell():
+    """税则通道：俗称不在 HS 英文条文里（"燃料电池"），靠税则中文品名命中，且首选是商品本身而非其零件。"""
+    r = call_tool("bt_hs_match", {"keyword": "燃料电池"})
+    assert r["匹配数量"] > 0
+    top = r["匹配结果"][0]
+    assert top["匹配通道"] == "税则"
+    assert top["匹配依据"].split("：", 1)[1].endswith("燃料电池")
+    assert top["hs_code"] in {"850131", "850132", "850133", "850134", "850680"}
+    assert "税则品名" in top
+    assert top["置信等级"] in ("高", "中")
+    assert all("燃料电池" in m.get("匹配依据", "") for m in r["匹配结果"] if m["匹配通道"] == "税则")
+
+
+def test_bt_hs_match_tariff_channel_beats_weak_semantic():
+    """"氢燃料电池"：税则品名命中的结果排在仅凭"电池"泛词命中的蓄电池废碎料之前。"""
+    r = call_tool("bt_hs_match", {"keyword": "氢燃料电池"})
+    assert r["匹配结果"][0]["匹配通道"] == "税则"
+
+
+def test_bt_hs_match_without_tariff_dict(monkeypatch):
+    """边界：税则字典缺失时不报错，退回原有字面/语义通道。"""
+    from tools import export_compute
+    monkeypatch.setitem(export_compute._loaded, "cn_tariff", {})
+    r = call_tool("bt_hs_match", {"keyword": "锂电池"})
+    assert r["匹配结果"][0]["hs_code"] == "850760"
+    assert all(m["匹配通道"] != "税则" for m in r["匹配结果"])
+
+
+def test_bt_hs_browse_narrows_by_level():
+    """bt_hs_browse 逐层收窄：章节列表 → 某章品目 → 某品目下的 HS6 子目。"""
+    chapters = call_tool("bt_hs_browse", {})
+    assert {"章节": "85", "章名": "第八十五章 电机、电气设备及其零件；录音机及放声机、电视图像、声音的录制和重放设备及其零件、附件",
+            "品目数": 48} in chapters["章节列表"]
+
+    headings = call_tool("bt_hs_browse", {"chapter": "85"})
+    assert {"品目": "8507", "品名": "蓄电池，包括隔板，不论是否矩形（包括正方形）：", "子目数": 7} in headings["品目列表"]
+
+    subs = call_tool("bt_hs_browse", {"chapter": "第八十五章", "heading": "8507"})
+    codes = [s["hs_code"] for s in subs["子目列表"]]
+    assert "850760" in codes and all(c.startswith("8507") for c in codes)
+    lithium = next(s for s in subs["子目列表"] if s["hs_code"] == "850760")
+    assert "锂离子蓄电池" in lithium["税则号列品名"]
+
+    bad = call_tool("bt_hs_browse", {"chapter": "84", "heading": "8507"})
+    assert "不在第 84 章" in bad["说明"]
+    unknown = call_tool("bt_hs_browse", {"chapter": "第九十九章"})
+    assert "未找到章节" in unknown["说明"] and unknown["章节列表"]
 
 
 def test_bt_hs_match_explicit_code_literal_channel():

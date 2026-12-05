@@ -19,7 +19,7 @@
     BIZDIG_PORT=9000 python server/main.py
 
 工具清单（详见 server/tools_register.py，全部为确定性计算，不含 LLM）:
-    bt_hs_match / bt_market_screen / bt_trade_curves /
+    bt_hs_match / bt_hs_browse / bt_market_screen / bt_trade_curves /
     bt_bilateral / bt_industry_map / bt_validate
 """
 

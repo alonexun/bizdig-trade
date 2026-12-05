@@ -6,11 +6,11 @@
 
 Deterministic MCP tool service for China export analysis / 外贸出口分析的 MCP 工具服务。
 
-**定位**：6 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**不含 LLM**；推理、行业知识与联网信息收集由宿主 AI 承担。
+**定位**：7 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**不含 LLM**；推理、行业知识与联网信息收集由宿主 AI 承担。
 
 ```
 bizdig-trade/
-├── server/            # MCP Server（Streamable HTTP）+ 6 个 bt_ 工具注册
+├── server/            # MCP Server（Streamable HTTP）+ 7 个 bt_ 工具注册
 ├── tools/             # 确定性计算核心（Comtrade 客户端/HS 匹配/市场筛选/生命周期）
 ├── data/export/       # 本地数据字典快照（HS2022/宏观指标/产业集群/区域表，随版本发布）
 ├── data/cache/        # 运行时缓存 + 每日配额计数（gitignore，仅存在于部署机）
@@ -34,7 +34,7 @@ bizdig-trade/
 2. 在 WorkBuddy 的 MCP 连接设置中新增连接，类型选择 **Streamable HTTP**；
 3. 地址填写 `https://<你的域名>/mcp`；
 4. 请求头添加 `X-API-Key: <你的key>`；
-5. 保存并启用连接，确认工具列表中出现 6 个 `bt_` 开头的工具。
+5. 保存并启用连接，确认工具列表中出现 7 个 `bt_` 开头的工具。
 
 也可以直接在 WorkBuddy Connector 市场搜索并安装 **BizDig Trade** 连接器（Connector 包见 [`connector/`](connector/README.md)），按表单填入服务地址与 API Key 即可，无需手工配置请求头。
 
@@ -63,7 +63,8 @@ MCP 只负责"给数据"，"怎么分析"由 3 份方法论文档规定。任选
 
 | 工具 | 用途 | 关键参数 |
 |---|---|---|
-| `bt_hs_match` | 产品关键词 → HS 编码列表（字面/语义双通道匹配），无匹配时给出改写建议 | `keyword`：产品关键词（中文/英文）或 4/6 位 HS 编码 |
+| `bt_hs_match` | 产品关键词 → HS 编码列表（字面/税则/语义三通道匹配：显式编码、中国进出口税则中文品名、英文词义），无匹配或置信度低时给出改写建议 | `keyword`：产品关键词（中文/英文）或 4/6 位 HS 编码 |
+| `bt_hs_browse` | 按层级浏览中国《进出口税则》中文品名，供 Agent 在关键词未命中时逐层比对 | `chapter`：2 位章节码或中文（如 "85"）；`heading`：可选 4 位品目（如 "8507"） |
 | `bt_market_screen` | 基于 WDI 宏观指标（GDP/人均 GDP/增长率）预筛选候选出口市场，附生命周期阶段与确定性评分 | `hs_code`：HS 编码；`region`：可选区域（中文名如"东南亚"或区域代码）；`min_gdp`：可选最低 GDP 门槛（美元） |
 | `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、CAGR 与生命周期阶段 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码（如 VN/US/JP） |
 | `bt_bilateral` | 目标国自华年度进口额（镜像口径，比中国自报出口更完整可靠），年份自动回退 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码 |
@@ -71,6 +72,18 @@ MCP 只负责"给数据"，"怎么分析"由 3 份方法论文档规定。任选
 | `bt_validate` | 对 Agent 生成的结论（集群城市/商家名单）做本地交叉验证，输出综合置信度评分 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码；`metrics`：待验证指标字典（`industry_clusters`/`merchants`） |
 
 所有工具不抛异常：数据不可得、触发 UN Comtrade 每日配额软限（450 次）或超出免费额度时，返回 `degraded: true` 与中文说明，由宿主 Agent 降级处理。
+
+### 税则字典更新（每年一次）
+
+`data/export/cn_tariff.json` 来自国务院关税税则委员会每年 12 月发布的次年《中华人民共和国进出口税则》。更新时下载新税则 PDF，在项目根目录依次执行：
+
+```
+python -m tools.build_cn_tariff parse <进出口税则PDF>
+python -m tools.build_cn_tariff crawl10
+python -m tools.build_cn_tariff build
+```
+
+三步分别完成：解析 8 位税则号列与品名、抓取 10 位海关商品编号品名、合并生成字典并清理中间文件。
 
 ---
 
