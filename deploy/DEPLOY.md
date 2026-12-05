@@ -51,6 +51,36 @@ sudo apt update && sudo apt install -y git
 > 克隆目标目录已存在时须为空目录（第 1 步新建的家目录即为空，可直接克隆）。
 > 克隆后确认属主：`sudo chown -R bizdig:bizdig /opt/bizdig-trade`。
 
+## 2b. 同步数据字典（内部数据，不在仓库里）
+
+`data/export/` 下的数据字典不随仓库分发，代码克隆后目录是空的，必须从维护者的私有备份单独拷入。在本机执行：
+
+```powershell
+scp -r <私有备份目录>\data-export\* xinolyn-ops:/tmp/
+```
+
+```bash
+sudo mkdir -p /opt/bizdig-trade/data/export
+sudo cp /tmp/*.json /opt/bizdig-trade/data/export/
+sudo chown -R bizdig:bizdig /opt/bizdig-trade/data/export
+ls -la /opt/bizdig-trade/data/export    # 应看到 hs_code_dict.json 等 6 个文件
+```
+
+没有这些文件服务也能启动，但匹配类工具只会返回空结果。数据字典每次更新后都要重复这一步。
+
+> **已部署的旧版本首次升级到“数据不在仓库”之后的提交时**：拉取会把服务器上原本由 git 跟踪的 5 个字典文件删掉。拉取前先把它们移到目录外，拉取后再移回：
+
+```bash
+cd /opt/bizdig-trade
+sudo -u bizdig mkdir -p /tmp/bizdig-data-keep
+sudo -u bizdig mv data/export/*.json /tmp/bizdig-data-keep/     # 拉取前
+# ……执行第 8 节的更新流程（git pull 或 git bundle）……
+sudo -u bizdig mv /tmp/bizdig-data-keep/*.json data/export/      # 拉取后
+ls -la data/export
+```
+
+之后这些文件不再被 git 跟踪，以后拉取不会再影响它们。
+
 ## 3. Python 3.11 虚拟环境与依赖
 
 - **Debian 12**：自带 Python 3.11，直接 `sudo apt install -y python3.11 python3.11-venv`。
@@ -263,6 +293,8 @@ sudo -u bizdig .venv/bin/pip install -r requirements.txt   # 仅依赖变更时�
 sudo systemctl restart bizdig-trade
 systemctl status bizdig-trade --no-pager                   # 确认拉起
 ```
+
+数据字典不随 `git pull` 更新：字典有变化时，按第 2b 节单独同步 `data/export/`，再重启服务。
 
 > **服务器拉不动 GitHub 时**：这台机器访问 GitHub 常见 `GnuTLS recv error (-110): The TLS connection was non-properly terminated`。改用 git bundle 经 SSH 送过去，提交号与远端完全一致：
 >

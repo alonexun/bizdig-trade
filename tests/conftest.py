@@ -6,6 +6,23 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+DATA_EXPORT_DIR = Path(__file__).resolve().parent.parent / "data" / "export"
+# 依赖本地数据字典的测试模块。数据文件属于内部数据、不随公开仓库分发，
+# 因此从公开仓库克隆后这些模块整体跳过；其余测试不依赖数据，照常运行。
+DATA_DEPENDENT_MODULES = {
+    "test_dict_builders", "test_export_compute", "test_market_recommend_fix",
+    "test_mcp_tools", "test_e2e_http", "test_metering",
+}
+
+
+def pytest_collection_modifyitems(config, items):
+    if (DATA_EXPORT_DIR / "hs_code_dict.json").exists():
+        return
+    skip = pytest.mark.skip(reason="本地数据字典未安装（数据文件不随公开仓库分发）")
+    for item in items:
+        if item.path.stem in DATA_DEPENDENT_MODULES:
+            item.add_marker(skip)
+
 
 @pytest.fixture(autouse=True)
 def _metering_db_isolation(tmp_path, monkeypatch):

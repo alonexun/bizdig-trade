@@ -6,3 +6,6 @@ __pycache__/
 pytest-cache-files-*/
 tests/eval/tmp/
 data/cache/
+# 数据字典属于内部数据，不随公开仓库分发；只保留目录占位
+data/export/*
+!data/export/.gitkeep

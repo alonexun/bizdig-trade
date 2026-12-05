@@ -12,14 +12,14 @@ Deterministic MCP tool service for China export analysis / 外贸出口分析的
 bizdig-trade/
 ├── server/            # MCP Server（Streamable HTTP）+ 7 个 bt_ 工具注册
 ├── tools/             # 确定性计算核心（Comtrade 客户端/HS 匹配/市场筛选/生命周期）
-├── data/export/       # 本地数据字典快照（HS2022/宏观指标/产业集群/区域表，随版本发布）
+├── data/export/       # 本地数据字典（HS2022/宏观指标/产业集群/税则品名；内部数据，不随仓库分发）
 ├── data/cache/        # 运行时缓存 + 每日配额计数（gitignore，仅存在于部署机）
 ├── skills/            # 3 份方法论 SKILL.md（供宿主 Agent 加载）
 ├── metering/          # API Key 生成与提额、自助申请、用量统计、免费额度限额
 ├── connector/         # WorkBuddy Connector 市场发布包
 ├── connector-dsh/     # DeepSeek Harness 连接器描述符与提交说明
 ├── deploy/            # systemd + nginx 部署工件与手册
-└── tests/             # pytest 测试套件（121 passed / 2 skipped）
+└── tests/             # pytest 测试套件（125 passed / 2 skipped；无数据字典时 105 项自动跳过）
 ```
 
 > **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用）。
@@ -30,7 +30,7 @@ bizdig-trade/
 
 ### 1. 添加 MCP Server
 
-1. 自行部署本服务（见 [deploy/DEPLOY.md](deploy/DEPLOY.md)），或使用实例提供方提供的两个信息：服务地址（形如 `https://<你的域名>/mcp`）与 API Key（`X-API-Key` 请求头的值，由服务方通过 `python -m metering.gen_key "标签"` 生成，或在 <https://des-hy.com/signup> 自助申请）；
+1. 使用公共实例（见下方公共实例地址），或由实例提供方给出两个信息：服务地址（形如 `https://<你的域名>/mcp`）与 API Key（`X-API-Key` 请求头的值，由服务方通过 `python -m metering.gen_key "标签"` 生成，或在 <https://des-hy.com/signup> 自助申请）。本仓库只公开代码和方法，`data/export/` 下的数据字典不随仓库分发，自行部署前需要自备这些文件；
 2. 在 WorkBuddy 的 MCP 连接设置中新增连接，类型选择 **Streamable HTTP**；
 3. 地址填写 `https://<你的域名>/mcp`；
 4. 请求头添加 `X-API-Key: <你的key>`；
@@ -84,6 +84,10 @@ python -m tools.build_cn_tariff build
 ```
 
 三步分别完成：解析 8 位税则号列与品名、抓取 10 位海关商品编号品名、合并生成字典并清理中间文件。
+
+### 数据文件
+
+`data/export/` 下的全部数据字典属于内部数据，已加入 `.gitignore`，不随公开仓库分发。代码在没有数据字典时可以启动，但匹配类工具会返回空结果，完整数据只存在于部署机。维护者更新字典后，需要单独把 `data/export/` 同步到部署机，同步步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
 
 ---
 
@@ -170,8 +174,8 @@ Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](depl
 | 数据 | 来源 | 更新方式与频率 |
 |---|---|---|
 | 双边贸易额/贸易双曲线 | UN Comtrade Plus API（官方统计） | 查询时实时拉取并写入 `data/cache/` 运行时缓存（30 天 TTL，配额耗尽时作降级数据源）；每日配额软限 450 次（计数持久化，重启不归零）。年度数据有 12–18 个月发布滞后，工具按候选年份链（近 4 年）自动回退 |
-| 宏观指标（GDP/人均 GDP/增长率） | 世界银行 WDI | 随 `data/export/market_profiles.json` 静态发布，版本化更新 |
-| HS 编码字典/行业关键词/产业集群分布 | 本地 `data/export/*.json`（HS2022 章节 + 产业园分布） | 随版本发布更新 |
+| 宏观指标（GDP/人均 GDP/增长率） | 世界银行 WDI | 存于 `data/export/market_profiles.json`（内部数据，不随仓库分发），版本化更新 |
+| HS 编码字典/行业关键词/产业集群分布/税则品名 | 本地 `data/export/*.json`（HS2022 章节 + 产业园分布 + 进出口税则） | 内部数据，不随仓库分发，由维护者更新后同步到部署机 |
 
 ---
 
