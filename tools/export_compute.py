@@ -35,6 +35,35 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data" / "export"
 
 
+def _overlay_trade_cache(profiles: dict) -> dict:
+    """把运行时缓存（data/cache/comtrade_cache.json）里 30 天内拉取的贸易曲线
+    叠加到市场画像上，使实时拉取过的 (HS, 国家) 下次可直接命中本地缓存。"""
+    try:
+        from datetime import datetime, timedelta, timezone
+        from tools import comtrade_client
+        with open(comtrade_client.CACHE_PATH, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError, ImportError):
+        return profiles
+    fresh_before = datetime.now(timezone.utc) - timedelta(days=30)
+    for key, value in cache.items():
+        if key == "_china_export" and isinstance(value, dict):
+            profiles["_china_export"] = {**profiles.get("_china_export", {}), **value}
+        elif isinstance(value, dict) and isinstance(value.get("import_trend"), dict):
+            trends = {}
+            for hs_code, entry in value["import_trend"].items():
+                try:
+                    fetched_at = datetime.fromisoformat(str(entry.get("fetched_at", "")))
+                except ValueError:
+                    fetched_at = None
+                if fetched_at is None or fetched_at >= fresh_before:
+                    trends[hs_code] = entry
+            if trends:
+                profile = profiles.setdefault(key, {})
+                profile["import_trend"] = {**profile.get("import_trend", {}), **trends}
+    return profiles
+
+
 def _load_dict(name: str) -> dict:
     if name in _loaded:
         return _loaded[name]
@@ -44,6 +73,8 @@ def _load_dict(name: str) -> dict:
             _loaded[name] = json.load(f)
     else:
         _loaded[name] = {}
+    if name == "market_profiles":
+        _loaded[name] = _overlay_trade_cache(_loaded[name])
     return _loaded[name]
 
 

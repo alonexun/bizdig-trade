@@ -19,7 +19,7 @@ bizdig-trade/
 ├── connector/         # WorkBuddy Connector 市场发布包
 ├── connector-dsh/     # DeepSeek Harness 连接器描述符与提交说明
 ├── deploy/            # systemd + nginx 部署工件与手册
-└── tests/             # pytest 测试套件（125 passed / 2 skipped；无数据字典时 105 项自动跳过）
+└── tests/             # pytest 测试套件（129 passed / 2 skipped；无数据字典时 109 项自动跳过）
 ```
 
 > **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用）。

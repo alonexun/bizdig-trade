@@ -15,6 +15,9 @@
                       compute_confidence / classify_industry / match_industrial_parks
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as _TimeoutError
+import threading
+
 from metering.instrument import instrument_tool
 from tools import comtrade_client
 from tools.comtrade_client import (
@@ -38,6 +41,34 @@ from tools.export_compute import (
     tariff_hs6_name,
     validate_merchants,
 )
+
+
+# ── Comtrade 拉取的时间预算 ──
+# UN Comtrade 单个请求超时 45 秒且会按候选年份多次回退，最坏一次拉取可达数分钟，
+# 期间同一会话的后续工具调用都会排队而超时。因此拉取放在工作线程里，工具最多等待
+# FETCH_BUDGET_SEC 秒；超时后拉取不中断，继续在后台写入缓存，下次调用直接命中。
+FETCH_BUDGET_SEC = 20
+_fetch_pool = ThreadPoolExecutor(max_workers=2)
+_fetch_jobs: dict[tuple, Future] = {}
+_fetch_jobs_lock = threading.Lock()
+
+
+def _fetch_within_budget(fetch, job_key: tuple, budget: float = FETCH_BUDGET_SEC):
+    """在工作线程执行 fetch，最多等待 budget 秒，返回 (是否完成, fetch 的返回值)。
+    未完成表示仍在后台拉取；同一 job_key 进行中时不重复发起。"""
+    with _fetch_jobs_lock:
+        fut = _fetch_jobs.get(job_key)
+        if fut is None or fut.done():
+            fut = _fetch_pool.submit(fetch)
+            _fetch_jobs[job_key] = fut
+    try:
+        return True, fut.result(timeout=budget)
+    except _TimeoutError:
+        return False, None
+
+
+_SLOW_NOTE = (f"UN Comtrade 响应缓慢，本次已等待 {FETCH_BUDGET_SEC} 秒；拉取仍在后台进行，"
+              "请稍后重试，届时将直接读取本地缓存")
 
 
 # ═══════════════════════════════════════════
@@ -305,7 +336,9 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
             f"今日 Comtrade 配额已达软限（{ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT} 次/日），"
             "本次拉取已降级跳过，请改用已有缓存数据或明日重试")
     try:
-        fetcher.fetch_lifecycle_batch(hs, [cc])
+        done, _ = _fetch_within_budget(
+            lambda: fetcher.fetch_lifecycle_batch(hs, [cc]), ("curves", hs, cc),
+            budget=FETCH_BUDGET_SEC)
     except QuotaExhausted:
         return _curves_unavailable(
             hs, cc, "Comtrade 每日配额已耗尽，本次拉取已降级跳过，不抛出异常")
@@ -314,6 +347,8 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
     if result.get("quarterly_data"):
         return _curves_payload(hs, cc, result, "comtrade", False,
                                "本次实时拉取 UN Comtrade（已消耗配额）")
+    if not done:
+        return _curves_unavailable(hs, cc, _SLOW_NOTE)
     return _curves_unavailable(
         hs, cc, "UN Comtrade 候选年份链（近 4 年）内无该产品数据")
 
@@ -374,7 +409,13 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
             f"今日 Comtrade 配额已达软限（{ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT} 次/日），"
             "本次拉取已降级跳过，请改用已有缓存数据或明日重试")
 
-    result = fetcher.fetch_bilateral_from_china(hs, [cc])
+    done, result = _fetch_within_budget(
+        lambda: fetcher.fetch_bilateral_from_china(hs, [cc]), ("bilateral", hs, cc),
+        budget=FETCH_BUDGET_SEC)
+    if not done:
+        return _bilateral_payload(
+            hs, cc, 0, "", "unavailable", True,
+            f"UN Comtrade 响应缓慢，本次已等待 {FETCH_BUDGET_SEC} 秒，请稍后重试")
     entry = result.get(cc, {}) or {}
     if entry.get("data_source") == "UNComtrade_API":
         return _bilateral_payload(

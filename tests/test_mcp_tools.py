@@ -150,6 +150,82 @@ def test_bt_hs_match_no_match_returns_suggestions():
     assert len(r["建议"]) >= 3
 
 
+def test_bt_hs_match_ignores_tariff_note_text():
+    """税则的章节/子目注释不是品名："编码器"只出现在注释文字里，不能据此命中 831190。"""
+    r = call_tool("bt_hs_match", {"keyword": "编码器"})
+    assert all(m["hs_code"] != "831190" for m in r["匹配结果"])
+    subs = call_tool("bt_hs_browse", {"chapter": "83", "heading": "8311"})["子目列表"]
+    assert subs[-1]["hs_code"] == "831190" and subs[-1]["税则号列品名"] == ["其他"]
+
+
+def _write_trade_cache(monkeypatch, hs: str, cc: str, fetched_at: str) -> None:
+    import json
+    entry = {
+        "quarterly_data": [10, 11, 12, 13, 20, 21, 22, 23],
+        "quarterly_labels": ["2024Q1", "2024Q2", "2024Q3", "2024Q4", "2025Q1", "2025Q2", "2025Q3", "2025Q4"],
+        "data_source": "UNComtrade_API",
+        "fetched_at": fetched_at,
+    }
+    comtrade_client.CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    comtrade_client.CACHE_PATH.write_text(json.dumps({
+        cc: {"import_trend": {hs: entry}},
+        "_china_export": {hs: {"quarterly_data": [100, 110, 120, 130, 200, 210, 220, 230],
+                               "quarterly_labels": entry["quarterly_labels"]}},
+    }), encoding="utf-8")
+    from tools import export_compute
+    export_compute._loaded.pop("market_profiles", None)
+
+
+def test_trade_curves_read_runtime_cache_after_fetch(monkeypatch):
+    """实时拉取写入运行时缓存后，贸易曲线直接读缓存：0 次 API 调用，不再返回"无数据"。"""
+    from datetime import datetime, timedelta, timezone
+    from tools import export_compute
+    _write_trade_cache(monkeypatch, "903180", "FR",
+                       datetime.now(timezone.utc).isoformat())
+    try:
+        monkeypatch.setattr(comtrade_client.requests, "get", _boom_get)
+        before = comtrade_client._daily_call_count
+        r = call_tool("bt_trade_curves", {"hs_code": "903180", "country": "FR"})
+        assert r["data_source"] == "cache" and r["degraded"] is False
+        assert r["进口季度数据"] == [10, 11, 12, 13, 20, 21, 22, 23]
+        assert r["中国出口季度数据"] == [100, 110, 120, 130, 200, 210, 220, 230]
+        assert comtrade_client._daily_call_count == before
+    finally:
+        export_compute._loaded.pop("market_profiles", None)
+
+
+def test_trade_curves_ignore_stale_runtime_cache(monkeypatch):
+    """超过 30 天的运行时缓存不再叠加（与缓存 TTL 一致）。"""
+    from datetime import datetime, timedelta, timezone
+    from tools import export_compute
+    _write_trade_cache(monkeypatch, "903180", "FR",
+                       (datetime.now(timezone.utc) - timedelta(days=40)).isoformat())
+    try:
+        monkeypatch.setattr(comtrade_client.requests, "get", _boom_get)
+        assert export_compute.analyze_lifecycle_trend("FR", "903180")["data_source"] == "unavailable"
+    finally:
+        export_compute._loaded.pop("market_profiles", None)
+
+
+def test_bt_trade_curves_slow_comtrade_returns_within_budget(monkeypatch):
+    """Comtrade 响应缓慢时，工具在时间预算内返回降级结果，不把会话拖到超时。"""
+    import time
+    import server.tools_register as reg
+
+    def slow_batch(self, hs, ccs):
+        time.sleep(1.5)
+        return {}
+
+    monkeypatch.setattr(ComtradeFetcher, "fetch_lifecycle_batch", slow_batch)
+    monkeypatch.setattr(reg, "FETCH_BUDGET_SEC", 0.3)
+    _set_fetcher_key(monkeypatch)
+    started = time.time()
+    r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
+    assert time.time() - started < 1.2
+    assert r["degraded"] is True and "响应缓慢" in r["说明"]
+    reg._fetch_jobs[("curves", "850760", "US")].result(timeout=5)  # 等后台拉取线程结束
+
+
 # ── 4. bt_market_screen ──
 
 def test_bt_market_screen_default():

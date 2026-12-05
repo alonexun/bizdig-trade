@@ -83,14 +83,15 @@ def parse(pdf_path: str) -> None:
                 if text and x0 < width * 0.40 and 80 <= y0 <= bottom:
                     rows.append((round(y0, 1), round(x0, 1), text))
         rows.sort()
-        for _, x0, text in rows:
+        last_y = None  # 上一行号列/品目/续行的纵坐标
+        for y0, x0, text in rows:
             m = ROW_RE.match(text)
             if m and x0 < width * 0.14:
                 code8, dashes, name = m.group(2).replace(".", ""), m.group(3), m.group(4).strip()
                 rec = {"code8": code8, "name": name, "path": "".join(s[1] for s in sub if s[0] < len(dashes)),
                        "heading_name": "".join(head_name), "chapter": ch_num, "chapter_title": ch_title}
                 out.append(rec)
-                pending = len(out) - 1
+                pending, last_y = len(out) - 1, y0
                 continue
             m = EX_RE.match(text)
             if m and x0 < width * 0.14:
@@ -98,23 +99,29 @@ def parse(pdf_path: str) -> None:
                 out.append({"code8": m.group(1), "name": m.group(2).strip(),
                             "path": "".join(s[1] for s in sub), "heading_name": "".join(head_name),
                             "chapter": ch_num, "chapter_title": ch_title, "ex": True})
-                pending = len(out) - 1
+                pending, last_y = len(out) - 1, y0
                 continue
             if HEAD_RE.match(text) and x0 < width * 0.14:
                 heading, head_name, sub, pending = text, [], [], "head"
+                last_y = y0
                 continue
             if x0 < width * 0.15:
                 continue  # 序号独占一行等无关内容
-            if x0 < width * 0.22:
+            if x0 < width * 0.182:
+                # 续行必须紧跟上一行（行距 ≤16pt）：章注、子目注释等说明文字虽在同一缩进带，
+                # 但与上一行相隔较远（或缩进更深），不能并入号列品名
+                adjacent = last_y is not None and 0 <= y0 - last_y <= 16
                 if SUBCH_RE.match(text):
                     sub, pending = [(0, text)], None
                 elif text.startswith("-"):
                     n = len(text) - len(text.lstrip("-"))
                     sub, pending = [s for s in sub if s[0] < n] + [(n, text.lstrip("-").strip())], None
-                elif pending == "head":
+                elif adjacent and pending == "head":
                     head_name.append(text)
-                elif isinstance(pending, int):
+                    last_y = y0
+                elif adjacent and isinstance(pending, int):
                     out[pending]["name"] += text
+                    last_y = y0
     LINES8_PATH.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     print(f"[parse] {len(out)} 条 8 位税则号列 -> {LINES8_PATH}")
 
