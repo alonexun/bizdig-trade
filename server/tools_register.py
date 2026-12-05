@@ -418,6 +418,10 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
         payload = _curves_payload(
             hs, cc, result, "comtrade", False,
             "本次向 UN Comtrade 拉取了尚未入库的数据（消耗 1 次拉取额度，数据已长期入库）")
+        if not done:
+            # 等待上限内已拿到自华进口与中国出口序列，但全球进口、年度总额仍在后台拉取
+            payload["incomplete"] = True
+            payload["说明"] += "；全球进口与年度总额仍在后台拉取，稍后重试即可读全（不再消耗拉取额度）"
     elif not done:
         payload = _curves_unavailable(hs, cc, _slow_note())
     else:
