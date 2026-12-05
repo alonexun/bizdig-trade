@@ -113,6 +113,58 @@ def test_quarters_aggregate_by_calendar_quarter():
     assert labels == ["2025Q1", "2025Q2", "2025Q3", "2025Q4"]
 
 
+# ── 1b. 接口记录汇总：不重复计算按关区/运输方式/第二伙伴拆分的行 ──
+
+def _row(value, customs="C00", mot=0, partner2=0, cmd="850760", period="2025"):
+    return {"primaryValue": value, "customsCode": customs, "motCode": mot,
+            "partner2Code": partner2, "cmdCode": cmd, "period": period}
+
+
+def test_sum_records_uses_only_unsplit_total_rows():
+    """德国案例的缩影：合计行 187，按关区/运输方式/第二伙伴拆分的行相加会成倍放大。"""
+    from tools.comtrade_client import _sum_records
+    rows = [
+        _row(187.0),                                   # 合计行
+        _row(62.0, customs="C01"), _row(62.0, customs="C01", mot=1000),   # 按关区拆分
+        _row(62.0, mot=1000), _row(93.5, partner2=528),                    # 按运输方式 / 第二伙伴拆分
+    ]
+    assert _sum_records(rows) == 187.0
+
+
+def test_sum_records_adds_up_child_codes_for_4digit_query():
+    """4 位编码查询返回多个子目：各子目的合计行相加；没有合计行时才对全部行去重求和。"""
+    from tools.comtrade_client import _sum_records
+    rows = [_row(100.0, cmd="850760"), _row(50.0, cmd="850780"),
+            _row(100.0, cmd="850760"), _row(50.0, cmd="850780", customs="C01")]
+    assert _sum_records(rows) == 150.0
+    split_only = [_row(10.0, mot=1000), _row(20.0, mot=3200), _row(10.0, mot=1000)]
+    assert _sum_records(split_only) == 30.0
+
+
+def test_request_annual_and_monthly_apply_total_row_rule(monkeypatch):
+    """接口返回带拆分行时，年度额与月度额都只取合计行。"""
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [
+                _row(100.0, period="2025"), _row(100.0, period="2025", customs="C01"),
+                _row(100.0, period="2025", customs="C01", partner2=528),
+            ]}
+
+    monkeypatch.setattr(comtrade_client.requests, "get", lambda *a, **k: FakeResp())
+    monkeypatch.setattr(ComtradeFetcher, "_rate_limit", lambda self: None)
+    f = ComtradeFetcher(api_key="test-key")
+    assert f._request_annual(276, 156, "2025", "850760") == 100.0
+
+    class FakeMonthly(FakeResp):
+        def json(self):
+            return {"data": [_row(10.0, period="202501"), _row(10.0, period="202501", mot=3200),
+                             _row(30.0, period="202502")]}
+    monkeypatch.setattr(comtrade_client.requests, "get", lambda *a, **k: FakeMonthly())
+    assert f._request_year(276, "M", "850760", 156, "2025") == {"202501": 10.0, "202502": 30.0}
+
+
 # ── 2. 旧缓存迁移 ──
 
 def _legacy_cache(path) -> None:

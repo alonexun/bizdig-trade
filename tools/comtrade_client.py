@@ -152,6 +152,30 @@ class ClientDisconnected(Exception):
     pass
 
 
+def _sum_records(records: list) -> float:
+    """汇总一组 Comtrade 记录（同一上报国、伙伴、流量、时期）的贸易额。
+
+    部分上报国（如德国）会把同一笔贸易按报关关区（customsCode）、运输方式（motCode）、
+    第二伙伴国（partner2Code）拆成多行返回。把所有行直接相加会成倍重复计算
+    （实例：德国自华进口 HS 850760 的 2025 年度额，全部行相加 1496 亿，实际 187 亿）。
+    因此只取未拆分的合计行（关区 C00、运输方式 0、第二伙伴国 0），并按商品编码去重后求和——
+    4 位编码查询会返回多个子目，各子目的合计行相加即总数。
+    上报国不提供合计行时（返回里没有任何满足条件的行），退回对全部行按
+    （编码、关区、运输方式、第二伙伴）去重后求和。
+    """
+    totals: dict[str, float] = {}
+    others: dict[tuple, float] = {}
+    for r in records:
+        value = float(r.get("primaryValue") or 0)
+        customs = str(r.get("customsCode") or "C00")
+        key = (str(r.get("cmdCode")), customs, r.get("motCode"), r.get("partner2Code"))
+        if customs in ("C00", "0", "") and not r.get("motCode") and not r.get("partner2Code"):
+            totals[str(r.get("cmdCode"))] = value
+        else:
+            others[key] = value
+    return sum(totals.values()) if totals else sum(others.values())
+
+
 class ComtradeFetcher:
     """Comtrade API 客户端 — 按时期入库、限速、配额管理。"""
 
@@ -621,15 +645,13 @@ class ComtradeFetcher:
                     print(f"    [HTTP {resp.status_code}]", end=" ", flush=True)
                     return None
 
-                out: dict[str, float] = {}
-                # 4位编码时 Comtrade 返回多条子目/分项记录，需全部加总得月度总额
-                # （按 period/partner/flow 去重会折叠子目导致严重低估，见 8504 案例）
-                for r in resp.json().get("data", []):
+                records = resp.json().get("data", [])
+                by_month: dict[str, list] = {}
+                for r in records:
                     period = str(r.get("period", ""))
                     if len(period) >= 6:
-                        mk = period[:6]
-                        out[mk] = out.get(mk, 0) + float(r.get("primaryValue") or 0)
-                return out
+                        by_month.setdefault(period[:6], []).append(r)
+                return {mk: _sum_records(rows) for mk, rows in by_month.items()}
 
             except QuotaExhausted:
                 raise
@@ -677,8 +699,7 @@ class ComtradeFetcher:
                     return None
 
                 records = resp.json().get("data", [])
-                # 4位编码时 Comtrade 返回多条子目/分项记录，需全部加总得总额
-                return round(sum(float(r.get("primaryValue") or 0) for r in records), 2)
+                return round(_sum_records(records), 2)
 
             except QuotaExhausted:
                 raise
