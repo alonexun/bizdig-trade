@@ -52,6 +52,15 @@
     {"id": 47, "category": "易混淆", "question": "我列了深圳、宁德两个锂电池集群城市，帮我交叉验证准不准", "expected": {"tool": "bt_validate", "params": {}}, "note": "考察点：验证用户给出的集群城市应选 bt_validate 而非 bt_industry_map"},
     {"id": 48, "category": "易混淆", "question": "8507 开头的编码都有哪些", "expected": {"tool": "bt_hs_match", "params": {"keyword": "8507"}}, "note": "考察点：4 位前缀检索编码列表"},
     {"id": 49, "category": "易混淆", "question": "燃料电池出口去东南亚哪个国家机会大", "expected": {"tool": "bt_market_screen", "params": {"region": "southeast_asia"}}, "note": "考察点：哪个国家机会大→市场筛选而非单国曲线"},
-    {"id": 50, "category": "易混淆", "question": "锂电池出口越南，年度贸易额总共是多少", "expected": {"tool": "bt_bilateral", "params": {"country": "VN"}}, "note": "考察点：年度贸易额 vs 季度曲线"}
+    {"id": 50, "category": "易混淆", "question": "锂电池出口越南，年度贸易额总共是多少", "expected": {"tool": "bt_bilateral", "params": {"country": "VN"}}, "note": "考察点：年度贸易额 vs 季度曲线"},
+
+    {"id": 51, "category": "明确", "question": "帮我算一下钢铁 HS 7208 出口德国要交多少欧盟碳关税", "expected": {"tool": "bt_cbam", "params": {"hs_code": "7208", "country": "DE"}}, "note": "新工具 bt_cbam：覆盖判定与成本"},
+    {"id": 52, "category": "明确", "question": "HS 850760 出口法国，出口重量 500 吨、实际排放强度 1.2，碳关税总成本是多少", "expected": {"tool": "bt_cbam", "params": {"hs_code": "850760", "country": "FR", "weight_tons": 500, "actual_intensity": 1.2}}, "note": "新工具 bt_cbam：按重量与实际排放值计算"},
+    {"id": 53, "category": "口语", "question": "钢材卖到法国要不要交碳关税，每吨大概多贵", "expected": {"tool": "bt_cbam", "params": {"country": "FR"}}, "note": "口语化问碳关税"},
+    {"id": 54, "category": "明确", "question": "用 HS 850760 生成德国市场的出口报告", "expected": {"tool": "bt_report", "params": {"hs_code": "850760", "country": "DE"}}, "note": "新工具 bt_report：单市场报告"},
+    {"id": 55, "category": "口语", "question": "锂电池出口东南亚，帮我出一份各市场的对比报告", "expected": {"tool": "bt_report", "params": {"region": "southeast_asia"}}, "note": "新工具 bt_report：多市场对比报告"},
+    {"id": 56, "category": "明确", "question": "看一下税则第 85 章下面有哪些品目", "expected": {"tool": "bt_hs_browse", "params": {"chapter": "85"}}, "note": "bt_hs_browse：按章节浏览税则品目"},
+    {"id": 57, "category": "易混淆", "question": "燃料电池这个词没匹配到 HS 编码，帮我按品目 8507 看下面的税则品名", "expected": {"tool": "bt_hs_browse", "params": {"chapter": "85", "heading": "8507"}}, "note": "考察点：关键词无匹配时逐层浏览税则，而非 bt_hs_match 或 bt_industry_map"},
+    {"id": 58, "category": "易混淆", "question": "燃料电池匹配不到编码，直接用 850760 查越南的双曲线", "expected": {"tool": "bt_trade_curves", "params": {"hs_code": "850760", "country": "VN"}}, "note": "考察点：关键词无匹配改用编码后，按问题本身选工具"}
   ]
 }

@@ -9,3 +9,5 @@ data/cache/
 # 数据字典属于内部数据，不随公开仓库分发；只保留目录占位
 data/export/*
 !data/export/.gitkeep
+# 碳关税来源文件与核对记录属于内部数据（含欧盟官方表格副本），不随仓库分发
+data/cbam_sources/

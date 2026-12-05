@@ -159,26 +159,28 @@ def test_bt_hs_match_ignores_tariff_note_text():
 
 
 def _write_trade_cache(monkeypatch, hs: str, cc: str, fetched_at: str) -> None:
-    import json
+    """把一条旧版 JSON 缓存格式的序列写入贸易数据库（等价于旧缓存迁移后的状态）。"""
+    from tools import export_compute, trade_store
     entry = {
         "quarterly_data": [10, 11, 12, 13, 20, 21, 22, 23],
-        "quarterly_labels": ["2024Q1", "2024Q2", "2024Q3", "2024Q4", "2025Q1", "2025Q2", "2025Q3", "2025Q4"],
+        "quarterly_labels": ["2024Q1", "2024Q2", "2024Q3", "2024Q4",
+                             "2025Q1", "2025Q2", "2025Q3", "2025Q4"],
         "data_source": "UNComtrade_API",
         "fetched_at": fetched_at,
     }
-    comtrade_client.CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    comtrade_client.CACHE_PATH.write_text(json.dumps({
-        cc: {"import_trend": {hs: entry}},
-        "_china_export": {hs: {"quarterly_data": [100, 110, 120, 130, 200, 210, 220, 230],
-                               "quarterly_labels": entry["quarterly_labels"]}},
-    }), encoding="utf-8")
-    from tools import export_compute
+    trade_store.put_period(trade_store.KIND_LEGACY_IMPORT, hs, cc, "series",
+                           entry, fetched_at)
+    trade_store.put_period(
+        trade_store.KIND_LEGACY_CN_EXPORT, hs, "", "series",
+        {"quarterly_data": [100, 110, 120, 130, 200, 210, 220, 230],
+         "quarterly_labels": entry["quarterly_labels"],
+         "data_source": "UNComtrade_API", "fetched_at": fetched_at}, fetched_at)
     export_compute._loaded.pop("market_profiles", None)
 
 
-def test_trade_curves_read_runtime_cache_after_fetch(monkeypatch):
-    """实时拉取写入运行时缓存后，贸易曲线直接读缓存：0 次 API 调用，不再返回"无数据"。"""
-    from datetime import datetime, timedelta, timezone
+def test_trade_curves_read_stored_data_without_fetch(monkeypatch):
+    """已入库的贸易数据直接读库：0 次 API 调用，不再返回"无数据"，也不消耗拉取额度。"""
+    from datetime import datetime, timezone
     from tools import export_compute
     _write_trade_cache(monkeypatch, "903180", "FR",
                        datetime.now(timezone.utc).isoformat())
@@ -189,23 +191,20 @@ def test_trade_curves_read_runtime_cache_after_fetch(monkeypatch):
         assert r["data_source"] == "cache" and r["degraded"] is False
         assert r["进口季度数据"] == [10, 11, 12, 13, 20, 21, 22, 23]
         assert r["中国出口季度数据"] == [100, 110, 120, 130, 200, 210, 220, 230]
+        assert "fetch_quota" not in r          # 只读已入库数据，不占用拉取额度
         assert comtrade_client._daily_call_count == before
     finally:
         export_compute._loaded.pop("market_profiles", None)
 
 
-def test_trade_curves_ignore_stale_runtime_cache(monkeypatch):
-    """超过 30 天的运行时缓存不再叠加（与缓存 TTL 一致）。"""
+def test_trade_curves_stale_data_needs_recheck(monkeypatch):
+    """库内数据超过 7 天未核对：下次查询需要重新拉取（会占用 1 次拉取额度）。"""
     from datetime import datetime, timedelta, timezone
-    from tools import export_compute
+    from tools import trade_store
     _write_trade_cache(monkeypatch, "903180", "FR",
-                       (datetime.now(timezone.utc) - timedelta(days=40)).isoformat())
-    try:
-        monkeypatch.setattr(comtrade_client.requests, "get", _boom_get)
-        assert export_compute.analyze_lifecycle_trend("FR", "903180")["data_source"] == "unavailable"
-    finally:
-        export_compute._loaded.pop("market_profiles", None)
-
+                       (datetime.now(timezone.utc) - timedelta(days=8)).isoformat())
+    years = ComtradeFetcher._monthly_year_candidates()
+    assert trade_store.curves_needs_fetch("903180", "FR", years) is True
 
 def test_bt_trade_curves_slow_comtrade_returns_within_budget(monkeypatch):
     """Comtrade 响应缓慢时，工具在时间预算内返回降级结果，不把会话拖到超时。"""
@@ -217,7 +216,7 @@ def test_bt_trade_curves_slow_comtrade_returns_within_budget(monkeypatch):
         return {}
 
     monkeypatch.setattr(ComtradeFetcher, "fetch_lifecycle_batch", slow_batch)
-    monkeypatch.setattr(reg, "FETCH_BUDGET_SEC", 0.3)
+    monkeypatch.setattr(reg, "get_fetch_budget", lambda: 0.3)
     _set_fetcher_key(monkeypatch)
     started = time.time()
     r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "US"})
@@ -453,7 +452,11 @@ def test_bt_industry_map_keyword():
     assert r["主要行业"] and r["主要行业"] != "未知"
     assert isinstance(r["产业集群"], list)
     assert "total_parks" in r["集聚统计"]
-    assert r["建议"] == []
+    if r["城市排名来源"] == "cluster_counts.json":
+        # 园区排名字典已部署：返回完整排名，并提示入驻企业需由宿主 agent 联网检索
+        assert any("联网检索" in s for s in r["建议"])
+    else:
+        assert r["建议"] == []
 
 
 def test_bt_industry_map_unknown_fallback():
@@ -513,16 +516,15 @@ def test_api_key_middleware(monkeypatch):
         assert r3.status_code != 401
 
 
-# ── 9. 真实 API 冒烟（仅配置 COMTRADE_API_KEY 时运行，消耗 1 次真实调用）──
+# ── 9. 真实 API 冒烟 ──
+# 仅在 BIZDIG_REAL_API=1 且配置了 COMTRADE_API_KEY 时运行；real_api_budget 夹具先读取当日
+# 已用额度（剩余不足 50 次则跳过），并把单次运行的真实接口调用限制在 20 次以内。
 
-@pytest.mark.skipif(
-    not os.environ.get("COMTRADE_API_KEY"),
-    reason="COMTRADE_API_KEY 未配置，跳过真实 Comtrade API 冒烟测试",
-)
-def test_bt_trade_curves_real_api_smoke():
+def test_bt_trade_curves_real_api_smoke(real_api_budget):
     r = call_tool("bt_trade_curves", {"hs_code": "850760", "country": "VN"})
     assert r["data_source"] in ("cache", "comtrade", "unavailable")
     assert "degraded" in r
+    assert real_api_budget["n"] <= 20
 
 
 if __name__ == "__main__":

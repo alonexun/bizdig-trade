@@ -18,6 +18,17 @@
       ①注册时向每个工具 docstring 注入额度说明——Agent 装载工具列表即可
         见，会在对话中向用户转述（见 server/tools_register.py）；
       ②当日首次调用的返回附 quota.notice 字段，Agent 可据此告知用户。
+
+拉取额度（未命中收费）:
+    - 贸易数据按时期长期入库（tools/trade_store.py），读取已入库数据不消耗任何拉取额度；
+    - 工具调用需要向 UN Comtrade 拉取尚未入库的数据时，消耗该身份 1 次拉取额度，
+      记入 fetch_credit_log 表；默认 3 次/日，环境变量 BIZDIG_FETCH_LIMIT_PER_KEY 覆盖
+      （<=0 不限制），api_keys.fetch_limit 非 NULL 时按 Key 生效（gen_key --fetch-limit）；
+    - 拉取额度用完时不调用接口：已有入库数据则返回并标明 incomplete=true，
+      没有数据则返回降级结果；两种情况都附说明与联系方式（BIZDIG_CONTACT_EMAIL），
+      并在 call_log 记 ok=0 / err=fetch_quota_exceeded（销售线索，见 metering/stats.py）；
+    - 拦截点在工具层（server/tools_register._fetch_credit_gate），因为只有工具本身
+      知道这次调用是否真的触发了外部拉取。
 """
 
 import functools
@@ -81,6 +92,88 @@ def _signup_hint() -> str:
     return f"可自助申请或申请提额：{url}。" if url else ""
 
 
+# ── 拉取额度（未命中收费）──
+# 已入库的贸易数据免费读；工具调用触发向 UN Comtrade 拉取新数据时，
+# 消耗该密钥 1 次拉取额度。默认 3 次/日，可按 Key 单独调高。
+_ERR_FETCH_QUOTA = "fetch_quota_exceeded"
+
+
+def get_fetch_limit() -> int:
+    """读取每 Key 每日拉取次数上限；<=0 表示不限制。"""
+    try:
+        return int(os.environ.get("BIZDIG_FETCH_LIMIT_PER_KEY", "3"))
+    except ValueError:
+        return 3
+
+
+def resolve_fetch_limit(api_key: str) -> int:
+    """解析某个身份实际生效的每日拉取次数；<=0 表示不限额。
+
+    Key 在 api_keys 表且 fetch_limit 非 NULL → 用该值；否则用全局默认。
+    """
+    default = get_fetch_limit()
+    if not api_key or api_key == "anonymous":
+        return default
+    try:
+        meta = store.get_key_meta(api_key)
+    except Exception:  # noqa: BLE001 —— 观测层故障不拦业务
+        return default
+    if meta and meta.get("fetch_limit") is not None:
+        return int(meta["fetch_limit"])
+    return default
+
+
+def check_fetch_quota(api_key: str) -> tuple[bool, int, int]:
+    """判断是否还能触发外部拉取。返回 (allowed, 已用拉取次数, 每日拉取上限)。"""
+    limit = resolve_fetch_limit(api_key)
+    if limit <= 0:
+        return True, 0, limit
+    try:
+        used = store.count_fetch_credits_today(api_key)
+    except Exception as exc:  # noqa: BLE001 —— 观测层故障不拦业务
+        print(f"[LIMITS] 拉取额度查询失败（放行）: {exc!r}",
+              file=sys.stderr, flush=True)
+        return True, 0, limit
+    return used < limit, used, limit
+
+
+def consume_fetch_credit(api_key: str, tool: str) -> None:
+    """记一次拉取消耗；记录失败不拦截本次调用。"""
+    try:
+        store.consume_fetch_credit(api_key, tool)
+    except Exception as exc:  # noqa: BLE001 —— 记录失败不影响工具
+        print(f"[LIMITS] 拉取消耗记录失败: {exc!r}", file=sys.stderr, flush=True)
+
+
+def contact_hint() -> str:
+    """额度用完时的联系方式：联系邮箱 → 自助申请地址 → 通用提示。"""
+    email = os.environ.get("BIZDIG_CONTACT_EMAIL", "").strip()
+    if email:
+        return f"如需更多拉取额度请联系 {email}"
+    hint = _signup_hint()
+    if hint:
+        return "如需更多拉取额度，" + hint
+    return "如需更多拉取额度请联系服务方"
+
+
+def fetch_exhausted_message(used: int, limit: int) -> str:
+    return (f"该 API Key 今日的拉取额度已用完（{used}/{limit}）。"
+            "平台尚未存有的贸易数据需要向 UN Comtrade 拉取，每次拉取消耗 1 次拉取额度；"
+            "已入库的数据可继续免费查询，拉取到的数据会长期保存、之后查询不再消耗额度。"
+            "UTC 0 点自动重置。" + contact_hint() + "。")
+
+
+def fetch_quota_info(api_key: str) -> dict:
+    """附在触发拉取的工具返回里的拉取额度块。"""
+    _, used, limit = check_fetch_quota(api_key)
+    info = {"used_today": used, "daily_limit": limit, "reset": "UTC 0 点重置"}
+    if limit > 0 and used >= limit - 1:
+        info["notice"] = (
+            f"拉取额度提示：今日已用 {used}/{limit} 次；用完后未入库的数据需等到 "
+            "UTC 0 点重置，或联系服务方提额。")
+    return info
+
+
 def check_quota(api_key: str) -> tuple[bool, int, int]:
     """判断是否放行。返回 (allowed, used_today, limit)。
 
@@ -134,10 +227,12 @@ def _quota_exceeded_result(api_key: str, used: int, limit: int) -> dict:
 
 
 def limit_tool(instrumented_fn, tool_name: str):
-    """包裹 instrument_tool(fn) 之后的工具：先查限额，再执行。
+    """包裹 instrument_tool(fn) 之后的工具：先查每日调用限额，再执行。
 
     超限时不执行工具本体，返回降级 dict 并补记一条
     call_log(ok=0, err="quota_exceeded")——超限尝试也是观测数据。
+    拉取额度（未命中收费）不在这里拦截：由触发拉取的工具在确认需要外部拉取时
+    调用 check_fetch_quota / consume_fetch_credit，只读已入库数据的调用不消耗。
     """
     @functools.wraps(instrumented_fn)
     def wrapper(*args, **kwargs):
@@ -165,6 +260,11 @@ def apply_quota_doc(fn) -> None:
     limit = get_daily_limit()
     if limit <= 0:
         return
+    fetch_limit = get_fetch_limit()
+    fetch_note = (
+        f"读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，"
+        f"每次消耗该 API Key 1 次拉取额度（每日 {fetch_limit} 次，可由服务方按 Key 调整）。"
+        if fetch_limit > 0 else "")
     base = fn.__doc__ or ""
     fn.__doc__ = (
         base.rstrip()
@@ -172,4 +272,5 @@ def apply_quota_doc(fn) -> None:
           "可由服务方按 Key 调整）；超出后当日"
           "返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在"
           "返回的 quota.notice 中再次提示。"
+        + (f"\n【拉取额度】{fetch_note}" if fetch_note else "")
     )

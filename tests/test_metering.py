@@ -293,17 +293,18 @@ def _legacy_key(tmp_path, monkeypatch) -> str:
 
 
 def test_legacy_db_migrated_idempotently(tmp_path, monkeypatch):
-    """旧库首次建连自动补三列，旧 key 记录完整保留；再次建连不报错。"""
+    """旧库首次建连自动补后加的列，旧 key 记录完整保留；再次建连不报错。"""
     key = _legacy_key(tmp_path, monkeypatch)
 
     meta = store.get_key_meta(key)
     assert meta == {"key": key, "label": "老客户",
                     "created_at": "2026-01-01T00:00:00+00:00",
-                    "daily_limit": None, "source": "gen_key", "contact": None}
+                    "daily_limit": None, "source": "gen_key", "contact": None,
+                    "fetch_limit": None}
 
     with store.connect() as conn:  # 二次建连：迁移无操作、无异常
         cols = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
-    assert {"daily_limit", "source", "contact"} <= cols
+    assert {"daily_limit", "source", "contact", "fetch_limit"} <= cols
     assert store.key_exists(key)
 
 

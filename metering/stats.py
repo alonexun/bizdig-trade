@@ -12,22 +12,36 @@
       设了独立限额的 Key 标注限额）
     - 免费额度撞顶信号（撞顶 Key 数、超限尝试次数、含联系方式的明细）
     - 按工具分布
+    - 工具耗时（每个工具的最大耗时、95 分位耗时、超过 5 秒的调用次数）
+    - 拉取额度（未命中收费）：拉取消耗次数，以及拉取额度用完的用户及联系方式
 
 --from/--to 为闭区间（YYYY-MM-DD），可只给一端；库不存在/无数据时输出 0。
 """
 
 import argparse
+import math
 import sys
 
 from metering import store
 
 _KEY_ANONYMOUS = "anonymous"
+_SLOW_MS = 5000.0
 
 
 def _fmt_pct(hit: int, total: int) -> str:
     if not total:
         return "—（无可判定调用）"
     return f"{hit / total * 100:.1f}%（可判定调用的 {total} 次中 {hit} 次命中）"
+
+
+def _fmt_ms(ms: float) -> str:
+    return f"{ms / 1000:.2f} 秒" if ms >= 1000 else f"{ms:.0f} 毫秒"
+
+
+def _p95(values: list[float]) -> float:
+    """95 分位（最近秩法：排序后第 ceil(0.95*n) 个）。"""
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
 
 
 def build_report(date_from: str | None = None,
@@ -112,16 +126,56 @@ def build_report(date_from: str | None = None,
     else:
         lines.append("  （无）")
 
-    # 按工具分布
+    # 按工具分布 + 耗时（最大 / 95 分位 / 超过 5 秒的次数）
     by_tool: dict[str, int] = {}
+    durations_by_tool: dict[str, list[float]] = {}
     for c in calls:
         by_tool[c["tool"]] = by_tool.get(c["tool"], 0) + 1
+        if c["duration_ms"] is not None:
+            durations_by_tool.setdefault(c["tool"], []).append(float(c["duration_ms"]))
     lines.append("")
     lines.append("── 按工具分布 ──")
     if by_tool:
         for tool, n in sorted(by_tool.items(), key=lambda x: -x[1]):
             lines.append(f"  {tool:<20} {n:>6} 次")
     else:
+        lines.append("  （无）")
+
+    lines.append("")
+    lines.append("── 工具耗时 ──")
+    if durations_by_tool:
+        for tool, ds in sorted(durations_by_tool.items()):
+            slow = sum(1 for d in ds if d > _SLOW_MS)
+            lines.append(
+                f"  {tool:<20} 最大 {_fmt_ms(max(ds))} | "
+                f"95 分位 {_fmt_ms(_p95(ds))} | 超过 5 秒 {slow} 次")
+    else:
+        lines.append("  （无）")
+
+    # 拉取额度（未命中收费）：谁用完了拉取额度 = 最直接的付费意向
+    fetch_used: dict[str, int] = {}
+    for row in store.fetch_credit_usage(date_from, date_to):
+        key = row["api_key"] or _KEY_ANONYMOUS
+        fetch_used[key] = fetch_used.get(key, 0) + 1
+    fetch_blocked: dict[str, int] = {}
+    for c in calls:
+        if str(c["err"] or "").startswith("fetch_quota_exceeded"):
+            key = c["api_key"] or _KEY_ANONYMOUS
+            fetch_blocked[key] = fetch_blocked.get(key, 0) + 1
+    lines.append("")
+    lines.append("── 拉取额度（未命中收费）──")
+    lines.append(f"拉取消耗: {sum(fetch_used.values())} 次 | "
+                 f"拉取额度用完的 Key 数: {len(fetch_blocked)} 个")
+    for api_key, n in sorted(fetch_blocked.items(), key=lambda x: -x[1]):
+        meta = meta_map.get(api_key, {})
+        limit = meta.get("fetch_limit")
+        limit_txt = "默认" if limit is None else ("不限" if limit <= 0 else str(limit))
+        contact = f"  联系方式: {meta['contact']}" if meta.get("contact") else ""
+        lines.append(
+            f"  …{api_key[-6:]}  [{label_map.get(api_key, '未认证' if api_key == _KEY_ANONYMOUS else '（表外 key）')}]  "
+            f"已消耗 {fetch_used.get(api_key, 0)} 次 / 被拦 {n} 次 / "
+            f"每日拉取上限 {limit_txt}{contact}")
+    if not fetch_blocked:
         lines.append("  （无）")
 
     return "\n".join(lines)

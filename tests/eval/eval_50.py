@@ -2,9 +2,10 @@
 ====================
 模拟 WorkBuddy 宿主 LLM 的工具选型能力：
 
-  1. 读取 6 个 bt_ 工具注册到 FastMCP 后的 name / description / inputSchema
+  1. 读取 9 个 bt_ 工具注册到 FastMCP 后的 name / description / inputSchema
      （即宿主在 tools/list 看到的准确描述，改 docstring 后自动生效）；
-  2. 对 questions.json 里的 50 个中文问题，让评测模型选出工具并给参数；
+  2. 对 questions.json 里的 58 个中文问题（v1.2.0 在原 50 问基础上补充 bt_cbam、
+     bt_report、bt_hs_browse 与"关键词无匹配改用编码"共 8 题），让评测模型选出工具并给参数；
   3. 与每题标注的期望工具 / 关键参数比对（参数按子集匹配 + 归一化）。
 
 评测模式:
@@ -198,6 +199,28 @@ def baseline_predict(q: str) -> dict:
         params["country"] = country
     if any(k in q for k in ("验证", "置信", "靠谱", "准不准", "交叉验证")):
         tool = "bt_validate"
+    elif any(k in q for k in ("碳关税", "CBAM", "碳成本")):
+        tool = "bt_cbam"
+        hs = _extract_hs(q)
+        if hs:
+            params["hs_code"] = hs
+    elif any(k in q for k in ("报告",)):
+        tool = "bt_report"
+        hs = _extract_hs(q)
+        if hs:
+            params["hs_code"] = hs
+        region = _extract_region(q)
+        if region and "country" not in params:
+            params["region"] = region
+    elif any(k in q for k in ("品目", "税则", "第 85 章", "第85章", "逐层")):
+        tool = "bt_hs_browse"
+        chapter = re.search(r"第\s*(\d+)\s*章", q)
+        if chapter:
+            params["chapter"] = chapter.group(1)
+        heading = re.search(r"品目\s*(\d{4})", q)
+        if heading:
+            params["heading"] = heading.group(1)
+            params.setdefault("chapter", params["heading"][:2])
     elif any(k in q for k in ("产业集群", "产业带", "产业园区", "行业分类",
                               "制造业")):
         tool = "bt_industry_map"
@@ -343,7 +366,7 @@ def run_eval(mode: str, round_no: int) -> dict:
             "pass": ok, "reason": reason,
         })
         mark = "PASS" if ok else "FAIL"
-        print(f"[{i:>2}/50] {mark}  {q['category']:<3} {q['question']}"
+        print(f"[{i:>2}/{len(questions)}] {mark}  {q['category']:<3} {q['question']}"
               + ("" if ok else f"  ← {reason}"))
 
     summary = _summarize(results, mode, round_no)
@@ -438,7 +461,7 @@ def _write_report(results: list[dict], summary: dict, runs: list[dict]) -> None:
     lines.append("## 失败题目清单与原因分析")
     lines.append("")
     if not failures:
-        lines.append("本轮无失败题目，50 问全部通过。")
+        lines.append(f"本轮无失败题目，{len(results)} 问全部通过。")
     else:
         lines.append(f"共 {len(failures)} 题失败：")
         lines.append("")

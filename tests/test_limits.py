@@ -14,6 +14,18 @@ def _reset_api_key_ctx():
     instrument.set_api_key("")
 
 
+# ── 每日额度护栏：默认禁止真实外部请求 ──
+
+def test_default_run_blocks_real_comtrade_request():
+    """未设置 BIZDIG_REAL_API=1 时，对 UN Comtrade 接口的真实请求直接报错（保护每日额度）。"""
+    import os
+    import requests
+
+    assert os.environ.get("BIZDIG_REAL_API") != "1", "本测试仅在默认模式（未开启真实接口）下有意义"
+    with pytest.raises(RuntimeError, match="已拦截"):
+        requests.get(comtrade_client.ComtradeFetcher._api_url("A"), timeout=5)
+
+
 # ── 限额拦截 ──
 
 def _echo_tool(value="ok"):
@@ -187,23 +199,21 @@ def test_quota_state_reset_next_day(monkeypatch):
     assert state["count"] == 0
 
 
-# ── 运行时缓存与静态数据隔离 ──
+# ── 运行时数据与静态数据隔离 ──
 
-def test_cache_write_isolated_from_profiles():
-    # 静态基线文件写缓存前后内容必须完全不变（存量 JP 缓存是 e2e 夹具，勿动）
-    profiles_before = comtrade_client.PROFILES_PATH.read_bytes() \
-        if comtrade_client.PROFILES_PATH.exists() else None
+def test_trade_store_isolated_from_profiles(tmp_path):
+    # 贸易数据库写入前后，静态基线文件 data/export/market_profiles.json 内容必须完全不变
+    profiles_path = comtrade_client.BASE_DIR / "data" / "export" / "market_profiles.json"
+    profiles_before = profiles_path.read_bytes() if profiles_path.exists() else None
 
-    fetcher = comtrade_client.ComtradeFetcher(api_key="")
-    fetcher._save_china_export_cache("8507", {
-        "quarterly_data": [1.0], "quarterly_labels": ["2024Q1"],
-        "data_source": "UNComtrade_API", "fetched_at": "2026-01-01T00:00:00+00:00",
-    })
+    from tools import trade_store
+    trade_store.put_period(trade_store.KIND_CN_EXPORT, "8507", "", "2024",
+                           {"months": {"202401": 1.0, "202402": 1.0,
+                                       "202403": 1.0, "202404": 1.0}})
+    assert trade_store.get_db_path() != profiles_path
+    assert trade_store.annual_value(trade_store.KIND_BILATERAL, "8507", "VN", "2024") == (False, 0.0)
 
-    cache = json.loads(comtrade_client.CACHE_PATH.read_text("utf-8"))
-    assert cache["_china_export"]["8507"]["quarterly_data"] == [1.0]
-    profiles_after = comtrade_client.PROFILES_PATH.read_bytes() \
-        if comtrade_client.PROFILES_PATH.exists() else None
+    profiles_after = profiles_path.read_bytes() if profiles_path.exists() else None
     assert profiles_after == profiles_before
 
 

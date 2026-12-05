@@ -14,14 +14,16 @@ SDK 的 streamable-http 客户端连 http://127.0.0.1:8899/mcp 走完整链路�
      且 `python -m metering.stats` 能看到这些调用
   4. 缓存命中路径（JP/854330）0 次 API 调用、不消耗 Comtrade 配额
 
-网络策略:
-  - bizdig-trade/.env（或环境变量）有 COMTRADE_API_KEY 且 comtradeapi.un.org
-    可达 → 子进程注入 key，bt_bilateral / bt_trade_curves 走真实 UN Comtrade
-  - 无 key 或无网络 → 子进程以无 key 模式启动，网络步骤断言确定性降级
-    （degraded=true + 中文说明），真实 API 断言部分跳过
+网络策略（默认零真实外部调用，保护 UN Comtrade 每日额度）:
+  - 仅当 BIZDIG_REAL_API=1、bizdig-trade/.env（或环境变量）有 COMTRADE_API_KEY、
+    comtradeapi.un.org 可达且当日剩余额度不少于 50 次时，子进程才注入真实 key，
+    bt_bilateral / bt_trade_curves 走真实 UN Comtrade
+  - 其余情况 → 子进程以无 key 模式启动，网络步骤断言确定性降级
+    （degraded=true + 中文说明）
 
 注意: 本测试读写真实 data/metering.sqlite（*.sqlite 已 gitignore），
-与 conftest 的临时库隔离 fixture 互不影响（本文件用裸 sqlite3 查询真实库）。
+与 conftest 的临时库隔离 fixture 互不影响（本文件用裸 sqlite3 查询真实库）；
+贸易数据库与配额计数则通过环境变量指向临时目录，不污染真实数据。
 """
 import json
 import os
@@ -31,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -40,6 +43,7 @@ PORT = 8899
 API_KEY = "e2e-http-key-8899ab"          # 仅本测试使用的假 key（经 env 白名单生效）
 URL = f"http://127.0.0.1:{PORT}/mcp"
 REAL_DB = PROJ_ROOT / "data" / "metering.sqlite"
+REAL_MIN_REMAINING = 50                  # 当日剩余额度低于此值时不走真实接口
 
 SEA_WHITELIST = {"VN", "SG", "MY", "TH", "ID", "PH", "MM", "KH", "LA", "BN"}
 BT_TOOLS = {"bt_hs_match", "bt_market_screen", "bt_trade_curves",
@@ -104,8 +108,17 @@ def server_ctx():
     env_file = _load_env_file(PROJ_ROOT / ".env")
     comtrade_key = env_file.get("COMTRADE_API_KEY") or \
         os.environ.get("COMTRADE_API_KEY", "")
-    # 有 key 且 Comtrade 可达才注入真实 key；否则无 key 模式（降级路径确定性）
-    network_ok = bool(comtrade_key) and _tcp_ok("comtradeapi.un.org", 443, timeout=8)
+    # 只有显式开启 BIZDIG_REAL_API=1、有 key、接口可达且当日剩余额度充足时才走真实接口；
+    # 否则无 key 模式（降级路径确定性），默认运行 pytest 不产生任何真实外部调用
+    network_ok = False
+    if os.environ.get("BIZDIG_REAL_API") == "1" and comtrade_key \
+            and _tcp_ok("comtradeapi.un.org", 443, timeout=8):
+        from tools import comtrade_client
+        quota = comtrade_client._load_quota_state_from(
+            PROJ_ROOT / "data" / "cache" / "comtrade_quota.json")
+        used = quota[1] if quota[0] == datetime.now(timezone.utc).strftime("%Y-%m-%d") else 0
+        remaining = comtrade_client.ComtradeFetcher.DAILY_QUOTA_HARD_LIMIT - used
+        network_ok = remaining >= REAL_MIN_REMAINING
 
     if _tcp_ok("127.0.0.1", PORT, timeout=1.0):
         pytest.skip(f"端口 {PORT} 已被占用，无法启动独立 E2E 服务")
@@ -116,6 +129,10 @@ def server_ctx():
     env["BIZDIG_DAILY_LIMIT_PER_KEY"] = "0"   # e2e 测链路不测限额（限额有专项测试）；
                                               # 子进程用真实 metering 库，历史累积计数
                                               # 不能影响链路断言
+    env["BIZDIG_FETCH_LIMIT_PER_KEY"] = "0"   # 拉取额度同样不在链路测试里拦截
+    # 贸易数据库与配额计数指向临时目录：子进程不读写真实贸易数据
+    env["BIZDIG_CACHE_DIR"] = tempfile.mkdtemp(prefix="bizdig_e2e_cache_")
+    env["BIZDIG_TRADE_DB"] = str(Path(env["BIZDIG_CACHE_DIR"]) / "trade_cache.sqlite")
     env.pop("COMTRADE_API_KEY", None)
     if network_ok:
         env["COMTRADE_API_KEY"] = comtrade_key
@@ -272,8 +289,8 @@ def test_full_chain_over_http(server_ctx):
         assert key in r_bilateral, f"bt_bilateral 缺少键 {key}"
     assert "mirror" in r_bilateral["数据口径"]
     if server_ctx["network_ok"]:
-        assert r_bilateral["data_source"] in ("comtrade", "unavailable")
-        if r_bilateral["data_source"] == "comtrade":
+        assert r_bilateral["data_source"] in ("cache", "comtrade", "unavailable")
+        if r_bilateral["data_source"] in ("cache", "comtrade"):
             assert r_bilateral["degraded"] is False
             assert r_bilateral["目标国自华进口额_usd"] > 0
             assert r_bilateral["年度"]

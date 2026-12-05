@@ -1,4 +1,4 @@
-# WorkBuddy 实机接入人工验证清单
+﻿# WorkBuddy 实机接入人工验证清单
 
 > 本文档供人工在 WorkBuddy（或任意支持 MCP Streamable HTTP 的宿主）中
 > 实机验证 bizdig-trade 服务使用。自动化测试已覆盖本地 HTTP 链路
@@ -68,7 +68,7 @@ python -m metering.stats --from <今天日期 YYYY-MM-DD>
 
 **预期**：总调用量 ≈ 第 2 步的提问次数（每次工具调用 +1）；按 Key 分布中
 出现第 1 步的 key（后 6 位）与标签「WorkBuddy 验证」；按工具分布覆盖
-上述 6 个 bt_ 工具；`ok` 全部为成功、失败为 0。
+上述 9 个 bt_ 工具；`ok` 全部为成功、失败为 0。
 （注：若同一 key 当日调用超过免费额度 BIZDIG_DAILY_LIMIT_PER_KEY（默认 20），
 超出部分会以 ok=0 / err=quota_exceeded 记录，属预期行为。）
 

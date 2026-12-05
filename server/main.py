@@ -40,6 +40,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E4
 
 from metering import limits, signup  # noqa: E402
 from server.tools_register import register_all_tools  # noqa: E402
+from tools import comtrade_client, trade_store  # noqa: E402
 
 _SIGNUP_PAGE = Path(__file__).resolve().parent / "signup_page.html"
 _SIGNUP_BODY_MAX = 4096
@@ -168,4 +169,7 @@ async def signup_endpoint(request: Request) -> Response:
     return JSONResponse(payload, status_code=status)
 
 if __name__ == "__main__":
+    # v1.2.0 起贸易数据按时期存入 data/trade_cache.sqlite；首次启动时把旧版 JSON 拉取
+    # 缓存导入数据库（幂等，导入后旧缓存文件改名停用）。
+    trade_store.migrate_legacy_cache(comtrade_client.CACHE_PATH)
     mcp.run(transport="streamable-http")

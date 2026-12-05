@@ -6,23 +6,48 @@
 
 Deterministic MCP tool service for China export analysis / 外贸出口分析的 MCP 工具服务。
 
-**定位**：7 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**不含 LLM**；推理、行业知识与联网信息收集由宿主 AI 承担。
+**定位**：9 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**平台不调用大模型、也不做联网检索**；推理、分析结论、行业知识与联网信息收集由宿主 AI 承担。
+
+当前版本 **v1.2.0**（变更说明见下方「版本说明」）。
 
 ```
 bizdig-trade/
-├── server/            # MCP Server（Streamable HTTP）+ 7 个 bt_ 工具注册
-├── tools/             # 确定性计算核心（Comtrade 客户端/HS 匹配/市场筛选/生命周期）
-├── data/export/       # 本地数据字典（HS2022/宏观指标/产业集群/税则品名；内部数据，不随仓库分发）
-├── data/cache/        # 运行时缓存 + 每日配额计数（gitignore，仅存在于部署机）
+├── server/            # MCP Server（Streamable HTTP）+ 9 个 bt_ 工具注册
+├── tools/             # 确定性计算核心（Comtrade 客户端/贸易数据库/HS 匹配/市场筛选/碳关税/报告）
+├── data/export/       # 本地数据字典（HS2022/宏观指标/产业集群/税则品名/园区排名/碳关税；内部数据，不随仓库分发）
+├── data/cache/        # 每日配额计数与碳价日缓存（gitignore，仅存在于部署机）
 ├── skills/            # 3 份方法论 SKILL.md（供宿主 Agent 加载）
-├── metering/          # API Key 生成与提额、自助申请、用量统计、免费额度限额
+├── metering/          # API Key 生成与提额、自助申请、用量统计、每日调用额度与拉取额度
 ├── connector/         # WorkBuddy Connector 市场发布包
 ├── connector-dsh/     # DeepSeek Harness 连接器描述符与提交说明
 ├── deploy/            # systemd + nginx 部署工件与手册
-└── tests/             # pytest 测试套件（129 passed / 2 skipped；无数据字典时 109 项自动跳过）
+└── tests/             # pytest 测试套件（默认不发起任何真实外部请求；无数据字典时依赖数据的模块自动跳过）
 ```
 
-> **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用）。
+> **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用、3 次免费拉取）。
+
+### 版本说明（v1.2.0）
+
+**新增工具（7 → 9）**
+
+- `bt_cbam`：欧盟碳关税测算——是否被覆盖、默认排放值、碳证书价格、每吨成本区间、风险等级、政策版本；可传入出口重量与实际排放值计算总成本。
+- `bt_report`：出口市场报告——单市场（双曲线图数据、双边额、碳关税、关键指标、产业集群排名）或多市场对比（市场评分排名图数据、产业集群排名），并返回一份不依赖外网脚本和样式的单文件 HTML 报告。
+
+**增强**
+
+- `bt_industry_map` 由"每行业前 5 个城市"改为返回该行业各城市的完整园区数排名（可用 `top_n` 限定前 N 名），并附城市坐标与主要园区的名称、级别、简介。
+- 贸易数据按时期长期入库：已拉取过的数据之后免费读，只补拉缺失的时期和超过 7 天未核对的最近两个时期；旧的临时缓存首次启动时自动导入。
+- `python -m metering.stats` 增加每个工具的最大耗时、95 分位耗时、超过 5 秒的调用次数，以及拉取额度用完的用户列表。
+- 工具等待 UN Comtrade 的时间上限可由 `BIZDIG_FETCH_BUDGET_SEC` 配置（默认 20 秒，范围 5–120）。
+
+**行为变化：未命中收费**
+
+- **读已入库的数据免费**：`bt_hs_match`、`bt_hs_browse`、`bt_market_screen`、`bt_industry_map`、`bt_validate`、`bt_cbam`、`bt_report`，以及查询平台已存有的贸易曲线和双边额（返回 `data_source: "cache"`），只占用每日免费调用次数，不消耗拉取额度。
+- **需要外部拉取时计次**：`bt_trade_curves` / `bt_bilateral` 查询的数据尚未入库时，平台需要向 UN Comtrade 拉取，这一次调用消耗该 API Key **1 次拉取额度**（免费 Key 默认每日 3 次，可单独调高）。一次拉取可能向接口发出多个请求，但只计 1 次。
+- **拉取额度用完时**：库内已有数据则返回并标明 `incomplete: true`（数据未重新核对）；没有数据则返回降级结果。两种情况都附说明和联系邮箱，不会报错。
+- **数据越用越便宜**：拉取到的数据长期入库，之后任何人查询同一数据都免费。
+- **同一数据不会重复计次**：拉取超时后在后台继续，稍后重试直接读库，不再消耗额度。
+- 现有工具与字段保持兼容：只新增工具和字段，不删除、不改名。
 
 ---
 
@@ -34,7 +59,7 @@ bizdig-trade/
 2. 在 WorkBuddy 的 MCP 连接设置中新增连接，类型选择 **Streamable HTTP**；
 3. 地址填写 `https://<你的域名>/mcp`；
 4. 请求头添加 `X-API-Key: <你的key>`；
-5. 保存并启用连接，确认工具列表中出现 7 个 `bt_` 开头的工具。
+5. 保存并启用连接，确认工具列表中出现 9 个 `bt_` 开头的工具。
 
 也可以直接在 WorkBuddy Connector 市场搜索并安装 **BizDig Trade** 连接器（Connector 包见 [`connector/`](connector/README.md)），按表单填入服务地址与 API Key 即可，无需手工配置请求头。
 
@@ -66,12 +91,25 @@ MCP 只负责"给数据"，"怎么分析"由 3 份方法论文档规定。任选
 | `bt_hs_match` | 产品关键词 → HS 编码列表（字面/税则/语义三通道匹配：显式编码、中国进出口税则中文品名、英文词义），无匹配或置信度低时给出改写建议 | `keyword`：产品关键词（中文/英文）或 4/6 位 HS 编码 |
 | `bt_hs_browse` | 按层级浏览中国《进出口税则》中文品名，供 Agent 在关键词未命中时逐层比对 | `chapter`：2 位章节码或中文（如 "85"）；`heading`：可选 4 位品目（如 "8507"） |
 | `bt_market_screen` | 基于 WDI 宏观指标（GDP/人均 GDP/增长率）预筛选候选出口市场，附生命周期阶段与确定性评分 | `hs_code`：HS 编码；`region`：可选区域（中文名如"东南亚"或区域代码）；`min_gdp`：可选最低 GDP 门槛（美元） |
-| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、CAGR 与生命周期阶段 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码（如 VN/US/JP） |
-| `bt_bilateral` | 目标国自华年度进口额（镜像口径，比中国自报出口更完整可靠），年份自动回退 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码 |
-| `bt_industry_map` | 产品关键词 → 行业分类 + 国内产业集群城市列表与集聚统计 | `keyword`：产品关键词（也可传 HS 编码） |
+| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、CAGR 与生命周期阶段。数据已入库时直接读库；否则向 UN Comtrade 拉取（消耗 1 次拉取额度）并长期入库 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码（如 VN/US/JP） |
+| `bt_bilateral` | 目标国自华年度进口额（镜像口径，比中国自报出口更完整可靠），年份自动回退，结果入库 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码 |
+| `bt_industry_map` | 产品关键词 → 行业分类 + 该行业各城市的完整园区数排名（含城市坐标与主要园区名称、级别、简介）；字典缺失时回退为前 5 个城市 | `keyword`：产品关键词（也可传 HS 编码）；`top_n`：可选，只返回前 N 名 |
+| `bt_cbam` | 欧盟碳关税测算：是否被覆盖、所属品类、默认排放值、碳证书价格、每吨成本区间、风险等级、政策版本与下次复核时间 | `hs_code`；`country`：目标国 ISO alpha-2 代码；`weight_tons`：可选出口重量（吨）；`actual_intensity`：可选实际排放强度（吨 CO2/吨产品） |
+| `bt_report` | 出口市场报告：单市场返回双曲线图数据、双边额、碳关税结果、关键指标与产业集群排名；多市场返回市场评分排名图数据与产业集群排名；附单文件 HTML 报告。只读已入库数据，不触发拉取 | `hs_code`；`country`：可选目标国（传入即单市场）；`region`：可选区域；`top_n`：可选产业集群前 N 名 |
 | `bt_validate` | 对 Agent 生成的结论（集群城市/商家名单）做本地交叉验证，输出综合置信度评分 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码；`metrics`：待验证指标字典（`industry_clusters`/`merchants`） |
 
-所有工具不抛异常：数据不可得、触发 UN Comtrade 每日配额软限（450 次）或超出免费额度时，返回 `degraded: true` 与中文说明，由宿主 Agent 降级处理。
+所有工具不抛异常：数据不可得、触发 UN Comtrade 每日配额软限（450 次）、拉取额度用完或超出每日免费调用次数时，返回 `degraded: true` 与中文说明，由宿主 Agent 降级处理。
+
+### 贸易数据长期入库与拉取额度
+
+UN Comtrade 接口有每日调用限额，且年度、季度数据属于历史事实。因此拉取到的贸易数据按时期存入部署机的 SQLite 数据库（`data/trade_cache.sqlite`）：
+
+- 已入库的时期不再拉取，查询直接读库（`data_source: "cache"`，不消耗拉取额度）；
+- 只拉取尚未入库的时期，以及最近两个超过 7 天未核对的时期（数据可能被上报国修订）；
+- 候选年份内查不到数据的"编码 + 国家"组合记录 24 小时，期间不重复查询；
+- 首次启动 v1.2.0 时自动导入旧版 JSON 临时缓存，之后停用。
+
+拉取额度（未命中收费）的规则见上方「版本说明」；按 Key 调高用 `python -m metering.gen_key --key <Key> --fetch-limit N`。
 
 ### 税则字典更新（每年一次）
 
@@ -89,6 +127,29 @@ python -m tools.build_cn_tariff build
 
 `data/export/` 下的全部数据字典属于内部数据，已加入 `.gitignore`，不随公开仓库分发。代码在没有数据字典时可以启动，但匹配类工具会返回空结果，完整数据只存在于部署机。维护者更新字典后，需要单独把 `data/export/` 同步到部署机，同步步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
 
+除税则字典外，v1.2.0 另有两个由离线脚本生成的数据文件（构建需要 pandas / openpyxl，服务运行时不需要）：
+
+```
+python -m tools.build_cluster_counts    # 产业园明细 → cluster_counts.json（城市 × 行业园区数排名）
+python -m tools.build_cbam_data         # 碳关税来源文件 → cbam_codes.json（覆盖清单与默认排放值）
+```
+
+`cluster_counts.json` 不包含园区联系人的姓名和电话；入驻企业、主导产品等信息不在平台数据里，由宿主 agent 联网检索。
+
+### 碳关税季度复核清单
+
+欧盟碳关税的覆盖范围、默认排放值和证书价格来源可能调整。**每季度首月**对照欧盟官方来源复核一次，逐项填写结果（复核记录保存在 `data/cbam_sources/sources.json` 的 `verification` 里，每条含结论、出处链接、核对日期、是否已核对）：
+
+1. **覆盖范围**：Regulation (EU) 2023/956 附件一及其后续修订是否有增删（新增商品类别、排除项、"ex" 限定）；适用国家是否有变化（挪威、冰岛自 2027-01-01 起适用，届时需重新生成数据文件）。
+2. **默认排放值**：委员会现行默认值表是否被新的实施条例替换或更正（现行：Commission Implementing Regulation (EU) 2025/2621，附件一与附件四经 (EU) 2026/1740 更正）；按出口国别（中国表）的数值和加成比例（水泥、钢铁、铝、氢 2026 年 10%、2027 年 20%、2028 年起 30%；化肥 1%）是否变化。
+3. **证书价格来源**：委员会"Price of CBAM certificates"页面最新公布的季度价格，与价格接口返回值比对；接口格式或署名要求是否变化（2027 年起委员会改为按周公布价格，届时需确认接口是否仍可用）。
+4. **处理方式**：
+   - 有变化 → 更新 `data/cbam_sources/` 下的来源文件与 `sources.json` 中的核对记录，运行 `python -m tools.build_cbam_data --policy-version <年份>Q<季度>`，把生成的 `data/export/cbam_codes.json` 同步到部署机并重启服务；`bt_cbam` 的返回会标明新的政策版本。
+   - 无变化 → 运行 `python -m tools.build_cbam_data --confirm-reviewed`，刷新复核时间，下次复核时间顺延一个季度。
+5. 未能核对的项目在 `verification` 中标为未核对，不得当作事实使用。
+
+`bt_cbam` 给出的按默认排放值计算的成本是上限估算：不扣除欧盟对同类产品的免费配额调整，也不扣除已在出口国支付的碳价；用户能提供实际排放强度时，传入 `actual_intensity` 可得到按实际值计算的结果。
+
 ---
 
 ## 三、SKILL.md 使用说明
@@ -98,16 +159,17 @@ python -m tools.build_cn_tariff build
 要点：
 - **工具是数据、技能是方法**：Agent 应先按 SKILL.md 的步骤调用工具取数，再按其模板组织输出；
 - **置信度铁律**：官方数据（data_source=comtrade）、缓存/推导（cache）、估算三类数字必须区分标注，低置信必须明示；
-- **联网分工**：MCP 工具不联网收集情报；最新关税政策、地缘动态等实时信息由宿主 Agent 用其原生搜索能力补充（《SKILL_客户开发与地缘风险》内附逐国搜索 checklist）；
+- **联网分工**：平台不调用大模型，也不做联网检索；最新关税政策、地缘动态、园区入驻企业等实时信息由宿主 Agent 用其原生搜索能力补充，并为每条结论标注来源链接与日期（《SKILL_客户开发与地缘风险》内附逐国检索步骤与 checklist）。涉及欧盟碳关税的成本与风险等级以 `bt_cbam` 的结果为准；
+- **分析结论由宿主 Agent 撰写**：`bt_report` 给出图表数据与关键指标（进口与出口增长率、生命周期阶段、中国份额、双边额、碳关税成本、集群规模），"关键成功要素"等结论由宿主 Agent 依据这些指标撰写，并写明每条结论引用了哪些指标；
 - 用户要"一份完整出口报告"时，按 7 段式（货品概览/货源集聚/内外贸对比/目标市场推荐/营销策略建议/场景策略/行动建议）联合三份技能完成。
 
 ---
 
 ## 四、权限声明与用量计量
 
-- 本服务仅访问**部署机上的本地数据文件**与 **UN Comtrade 公共 API**（comtradeplus.un.org）；
+- 本服务仅访问**部署机上的本地数据文件**、**UN Comtrade 公共 API**（comtradeapi.un.org，仅在查询的数据尚未入库时拉取）以及**碳证书价格接口**（`bt_cbam` 使用，每天最多请求一次）；平台不调用大模型，不做联网检索；
 - 不读写用户本地文件，不访问其他任何网络资源；
-- `X-API-Key` 仅用于服务端请求鉴权与**免费额度计量**（每 Key 每日默认 20 次，超出当日降级）；
+- `X-API-Key` 仅用于服务端请求鉴权与**额度计量**（每 Key 每日默认 20 次工具调用；查询未入库的贸易数据时另计拉取额度，默认每日 3 次）；
 - 服务端在 SQLite 中记录调用日志（key 后 6 位、工具名、耗时、缓存命中、Comtrade 消耗），仅用于配额管理与用量统计，不含对话内容。
 
 ---
@@ -137,33 +199,40 @@ COMTRADE_API_KEY=<你的 UN Comtrade API Key，不配则实时拉取类工具降
 BIZDIG_PORT=<监听端口，默认 8800>
 BIZDIG_API_KEYS=<逗号分隔的 X-API-Key 白名单，不配则全放行>
 BIZDIG_DAILY_LIMIT_PER_KEY=<每 Key 每日工具调用上限，默认 20；<=0 不限制>
-BIZDIG_CACHE_DIR=<运行时缓存目录，默认 data/cache/（已 gitignore）>
+BIZDIG_FETCH_LIMIT_PER_KEY=<每 Key 每日拉取次数上限，默认 3；<=0 不限制>
+BIZDIG_CONTACT_EMAIL=<拉取额度用完时提示的联系邮箱，不配则提示联系服务方>
+BIZDIG_FETCH_BUDGET_SEC=<等待 UN Comtrade 拉取的时间上限（秒），默认 20，范围 5-120>
+BIZDIG_TRADE_DB=<贸易数据库路径，默认 data/trade_cache.sqlite>
+BIZDIG_CACHE_DIR=<运行时目录，默认 data/cache/（已 gitignore）>
 BIZDIG_SIGNUP_ENABLED=<自助申请开关，默认关闭；填 1 开放 /signup>
 BIZDIG_SIGNUP_IP_PER_DAY=<同一 IP 每日申请上限，默认 3>
 BIZDIG_SIGNUP_DAILY_CAP=<全部用户每日申请总上限，默认 50>
 BIZDIG_SIGNUP_URL=<额度用完时提示的申请/提额地址，不配则不提示>
 ```
 
-> **免费额度**：每个 API Key 每日默认 20 次工具调用（超出当日返回 `degraded` 降级结果，UTC 0 点重置）。额度说明注入在每个工具的描述中，Agent 会在首次调用时向用户转述。公共实例务必保持限额——服务端共享单个 Comtrade key（每日 450 次软限）。私有部署可设 `<=0` 放开。
+> **额度**：每个 API Key 每日默认 20 次工具调用（超出当日返回 `degraded` 降级结果，UTC 0 点重置）；读取已入库数据不消耗拉取额度，需要向 UN Comtrade 拉取未入库数据时每次消耗 1 次拉取额度（默认每日 3 次）。额度说明注入在每个工具的描述中，Agent 会在首次调用时向用户转述。公共实例务必保持限额——服务端共享单个 Comtrade key（每日 450 次软限）。私有部署可设 `<=0` 放开。
 
 ### 启动与测试
 
 ```powershell
 python -m server.main        # 启动 MCP Server（Streamable HTTP，0.0.0.0:BIZDIG_PORT，路径 /mcp）
-python -m pytest tests -v    # 运行测试套件（mock 网络，不消耗 Comtrade 配额）
+python -m pytest tests -v    # 运行测试套件（默认不发起任何真实外部请求，不消耗每日额度）
 ```
+
+测试与每日额度：默认运行 `pytest` 时，任何发往外部主机的真实请求都会使测试失败（`tests/conftest.py` 护栏）；涉及每日调用次数和拉取次数的测试全部使用临时数据库。确需验证真实接口时，设置 `BIZDIG_REAL_API=1` 并在环境中提供 `COMTRADE_API_KEY`，此时真实接口冒烟测试会先读取当日已用额度（剩余不足 50 次则跳过），并把单次运行的真实接口调用限制在 20 次以内。
 
 ### API Key 管理
 
 ```powershell
-python -m metering.gen_key "用户标签"                        # 生成新的 X-API-Key（默认额度）
-python -m metering.gen_key "付费用户" --limit 500            # 新签发时就指定每日限额
-python -m metering.gen_key --key bt_xxx --limit 500          # 给已有 Key 提额（0 = 不限）
-python -m metering.gen_key --key bt_xxx --limit default      # 恢复为默认额度
-python -m metering.stats                                     # 调用统计 + 免费额度撞顶信号
+python -m metering.gen_key "用户标签"                                  # 生成新的 X-API-Key（默认额度）
+python -m metering.gen_key "付费用户" --limit 500 --fetch-limit 50      # 新签发时指定每日调用次数与拉取次数
+python -m metering.gen_key --key bt_xxx --limit 500                     # 给已有 Key 提高调用次数（0 = 不限）
+python -m metering.gen_key --key bt_xxx --fetch-limit 50                # 给已有 Key 提高拉取次数（0 = 不限）
+python -m metering.gen_key --key bt_xxx --fetch-limit default           # 拉取次数恢复默认
+python -m metering.stats                                               # 调用统计 + 工具耗时 + 免费额度/拉取额度用完的用户
 ```
 
-某个 Key 自己的限额优先于全局默认；提额只改限额，不动标签与创建时间。`metering.stats` 报告末尾的「免费额度撞顶信号」列出撞到免费上限的 Key 及其联系方式——这是判断该不该做付费的直接依据。
+某个 Key 自己的限额优先于全局默认；提额只改限额，不动标签与创建时间。`metering.stats` 报告里的「免费额度撞顶信号」列出每日调用次数用完的用户，「拉取额度」一节列出拉取次数用完的用户及其联系方式——这两类用户是最直接的提额与付费意向。
 
 Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。
 
@@ -173,7 +242,10 @@ Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](depl
 
 | 数据 | 来源 | 更新方式与频率 |
 |---|---|---|
-| 双边贸易额/贸易双曲线 | UN Comtrade Plus API（官方统计） | 查询时实时拉取并写入 `data/cache/` 运行时缓存（30 天 TTL，配额耗尽时作降级数据源）；每日配额软限 450 次（计数持久化，重启不归零）。年度数据有 12–18 个月发布滞后，工具按候选年份链（近 4 年）自动回退 |
+| 双边贸易额/贸易双曲线 | UN Comtrade Plus API（官方统计） | 数据尚未入库时向接口拉取，并按时期长期存入部署机的 `data/trade_cache.sqlite`（已入库的时期不再拉取；最近两个时期超过 7 天重新核对）。接口每日配额软限 450 次（计数持久化，重启不归零）。年度数据有 12–18 个月发布滞后，工具按候选年份链（近 4 年）自动回退 |
+| 欧盟碳关税覆盖清单与默认排放值 | 欧盟官方法规：Regulation (EU) 2023/956 附件一（覆盖范围）、Commission Implementing Regulation (EU) 2025/2621 及其更正条例 (EU) 2026/1740（正式期默认值表，按出口国别取值）。来源文件与逐条核对记录见 `data/cbam_sources/sources.json`（内部数据） | 每季度复核一次，见下方「碳关税季度复核清单」 |
+| 碳证书价格 | 欧盟委员会公布的 CBAM 证书季度价格；`bt_cbam` 通过第三方接口 `https://cbamguide.com/api/cbam-price` 读取（`cbam_codes.json` 的 `price_source.type` 标为 `third_party`），与委员会官网公布值核对一致 | 每天最多请求一次，失败时使用最近一次成功获取的价格并标明过期 |
+| 产业集群园区排名 | 产业园明细（四万余个园区）汇总的"城市 × 行业"园区数 | `python -m tools.build_cluster_counts` 离线生成，园区数据更新后重新生成 |
 | 宏观指标（GDP/人均 GDP/增长率） | 世界银行 WDI | 存于 `data/export/market_profiles.json`（内部数据，不随仓库分发），版本化更新 |
 | HS 编码字典/行业关键词/产业集群分布/税则品名 | 本地 `data/export/*.json`（HS2022 章节 + 产业园分布 + 进出口税则） | 内部数据，不随仓库分发，由维护者更新后同步到部署机 |
 

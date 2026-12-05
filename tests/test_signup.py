@@ -245,7 +245,7 @@ def test_signed_up_key_lists_tools_over_http(tmp_path):
             proc.wait(timeout=5)
 
     assert names == {"bt_hs_match", "bt_hs_browse", "bt_market_screen", "bt_trade_curves",
-                     "bt_bilateral", "bt_industry_map", "bt_validate"}
+                     "bt_bilateral", "bt_industry_map", "bt_validate", "bt_cbam", "bt_report"}
 
 
 def _tool_names(url: str, api_key: str) -> set[str]:

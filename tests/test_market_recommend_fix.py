@@ -4,11 +4,10 @@
 验证 UN Comtrade 数据拉取与计算相关修复：
   1. 年份候选链（月度 / 年度）
   2. HS 编码父级回退链（6→4→2 位）
-  3. 缓存读取策略（实时拉取为有意设计，守护不被误改）
+  3. 贸易数据按时期入库：已入库的年份不再请求接口（mock requests）
   4. _fetch_and_aggregate 的 HS 回退与年份回退联动（mock requests）
-  5. _fetch_one_annual 的年份+HS 双重回退（mock requests）
-  6. 串行拉取（并行会失败，串行为有意设计，守护不被误改）
-  7. 中国出口缓存写入含 quarterly_labels
+  5. 串行拉取（并行会失败，串行为有意设计，守护不被误改）
+  6. 全球年度与季度序列使用 partner=0 口径
   8. 前端曲线 X 轴对齐（纯函数验证 masterLen/toX 行为）
 
 所有外部 HTTP 调用均通过 monkeypatch mock，不消耗真实 Comtrade 配额。
@@ -89,19 +88,40 @@ def test_hs_fallback_chain_dedup():
     assert len(chain) == len(set(chain))
 
 
-# ── 3. 缓存读取策略（实时拉取为有意设计）──
+# ── 3. 贸易数据按时期入库 ──
 
-def test_cache_read_always_none_realtime_by_design():
-    """缓存读取有意禁用 — 始终实时拉取 Comtrade API 以保证数据时效性。
+def test_stored_periods_are_not_requested_again(monkeypatch):
+    """已入库的年份直接读库：第二次拉取同一编码不再请求接口。"""
+    import tools.comtrade_client as cmod
+    from tools import trade_store
+    f = cmod.ComtradeFetcher(api_key="test-key")
 
-    这是项目设计决策（非 bug）：_check_cache / _check_annual_cache 始终返回 None，
-    强制走实时拉取路径。本测试守护该设计不被误改。
-    """
-    from tools.comtrade_client import ComtradeFetcher
-    f = ComtradeFetcher(api_key="test")
-    assert f._check_cache("850760", None) is None
-    assert f._check_cache("850760", "US") is None
-    assert f._check_annual_cache("850760", "US") is None
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"period": f"2025{m:02d}", "primaryValue": 1000.0}
+                             for m in range(1, 13)]}
+
+    calls = []
+    monkeypatch.setattr(cmod.requests, "get",
+                        lambda url, **kw: calls.append(kw["params"]["period"]) or FakeResp())
+    monkeypatch.setattr(cmod.ComtradeFetcher, "_rate_limit", lambda self: None)
+
+    first = f._fetch_and_aggregate(reporter=842, flow="M", hs_code="850760",
+                                   label="t", country_code="US")
+    assert first["data_source"] == "UNComtrade_API" and first["api_calls"] > 0
+    n = len(calls)
+    years = cmod.ComtradeFetcher._monthly_year_candidates()
+    # partner=0 → 目标国全球进口月度序列
+    assert trade_store.monthly_plan(
+        trade_store.KIND_GLOBAL_IMPORT, "850760", "US", years)[1] == []
+
+    second = f._fetch_and_aggregate(reporter=842, flow="M", hs_code="850760",
+                                    label="t", country_code="US")
+    assert len(calls) == n                      # 没有新的接口请求
+    assert second["from_store"] is True and second["api_calls"] == 0
+    assert second["quarterly_data"] == first["quarterly_data"]
 
 
 # ── 4. _fetch_and_aggregate HS 回退联动 ──
@@ -110,9 +130,6 @@ def test_fetch_and_aggregate_falls_back_to_parent_hs(monkeypatch, tmp_path):
     """6 位 HS 无数据时，应回退到 4 位父级并返回 used_hs_code。"""
     import importlib
     import tools.comtrade_client as cmod
-
-    # 把 PROFILES_PATH 指向临时目录，避免污染真实缓存
-    monkeypatch.setattr(cmod, "PROFILES_PATH", str(tmp_path / "profiles.json"))
 
     f = cmod.ComtradeFetcher(api_key="test-key")
 
@@ -154,7 +171,6 @@ def test_fetch_and_aggregate_falls_back_to_parent_hs(monkeypatch, tmp_path):
 def test_fetch_and_aggregate_returns_unavailable_when_all_hs_empty(monkeypatch, tmp_path):
     """所有 HS 编码层级均无数据时返回 unavailable。"""
     import tools.comtrade_client as cmod
-    monkeypatch.setattr(cmod, "PROFILES_PATH", str(tmp_path / "profiles.json"))
     f = cmod.ComtradeFetcher(api_key="test-key")
 
     class FakeResp:
@@ -171,87 +187,15 @@ def test_fetch_and_aggregate_returns_unavailable_when_all_hs_empty(monkeypatch, 
     assert result["quarterly_data"] == []
 
 
-# ── 5. _fetch_one_annual 年份+HS 双重回退 ──
+# ── 5. 串行拉取（并行会失败，串行为有意设计）──
 
-def test_fetch_one_annual_year_then_hs_fallback(monkeypatch, tmp_path):
-    """年度数据：2025 无数据 → 2024 无数据 → ... → 4位 HS 命中。"""
-    import tools.comtrade_client as cmod
-    monkeypatch.setattr(cmod, "PROFILES_PATH", str(tmp_path / "profiles.json"))
-    f = cmod.ComtradeFetcher(api_key="test-key")
-
-    call_log = []
-
-    class FakeResp:
-        def __init__(self, status, payload):
-            self.status_code = status
-            self._payload = payload
-        def json(self):
-            return self._payload
-
-    def fake_get(url, headers=None, params=None, timeout=None):
-        yr = params.get("period", "")
-        hs = params.get("cmdCode", "")
-        call_log.append((yr, hs))
-        # 6位任何年份都无数据
-        if len(hs) == 6:
-            return FakeResp(200, {"data": []})
-        # 4位仅在 2023 有数据
-        if len(hs) == 4 and yr == "2023":
-            return FakeResp(200, {"data": [
-                {"partnerCode": 0, "flowCode": "M", "primaryValue": 500000.0}
-            ]})
-        return FakeResp(200, {"data": []})
-
-    monkeypatch.setattr(cmod.requests, "get", fake_get)
-    monkeypatch.setattr(cmod.ComtradeFetcher, "_rate_limit", lambda self: None)
-
-    result = f._fetch_one_annual("850760", "US", "2025")
-    assert result["data_source"] == "UNComtrade_API"
-    assert result["import_value_usd"] == 500000.0
-    assert result["year"] == "2023"
-    assert result["used_hs_code"] == "8507"
-    # 验证回退链被尝试
-    assert ("2025", "850760") in call_log
-    assert ("2023", "8507") in call_log
-
-
-# ── 6. 串行拉取（并行会失败，串行为有意设计）──
-
-def test_max_workers_is_1_serial_by_design():
-    """验证 fetch_lifecycle_batch 使用 min(1, N) 串行拉取。
-
-    这是项目设计决策（非 bug）：Comtrade 并发拉取会失败，故强制串行。
-    本测试守护该设计不被误改为并行。
-    """
+def test_countries_fetched_serially_by_design(monkeypatch):
+    """各国进口逐个串行处理，不使用线程池并发（Comtrade 并发请求会失败）。"""
     import inspect
     import tools.comtrade_client as cmod
     src = inspect.getsource(cmod.ComtradeFetcher.fetch_lifecycle_batch)
-    assert "min(1, len(fetch_countries))" in src
-    assert "min(3, len(fetch_countries))" not in src
-
-
-# ── 7. 中国出口缓存写入含 quarterly_labels ──
-
-def test_save_china_export_cache_persists_labels(tmp_path):
-    import tools.comtrade_client as cmod
-    cache_path = tmp_path / "cache" / "comtrade_cache.json"
-    f = cmod.ComtradeFetcher(api_key="test-key")
-    # 运行时缓存写 CACHE_PATH（data/cache/），与静态基线 PROFILES_PATH 隔离
-    import tools.comtrade_client as cm
-    original = cm.CACHE_PATH
-    cm.CACHE_PATH = cache_path
-    try:
-        f._save_china_export_cache("850760", {
-            "quarterly_data": [100, 200, 300, 400],
-            "quarterly_labels": ["2024Q1", "2024Q2", "2024Q3", "2024Q4"],
-            "data_source": "UNComtrade_API",
-        })
-        saved = json.loads(cache_path.read_text(encoding="utf-8"))
-        entry = saved["_china_export"]["850760"]
-        assert entry["quarterly_labels"] == ["2024Q1", "2024Q2", "2024Q3", "2024Q4"]
-        assert entry["quarterly_data"] == [100, 200, 300, 400]
-    finally:
-        cm.CACHE_PATH = original
+    assert "ThreadPoolExecutor" not in src
+    assert "for cc in country_codes:" in src
 
 
 # ── 8. 季度进口曲线口径：从中国进口(partner=156) ──
@@ -269,7 +213,8 @@ def test_fetch_country_imports_uses_partner_156():
     # _fetch_and_aggregate 应接受 partner 参数而非硬编码 0
     agg_src = inspect.getsource(cmod.ComtradeFetcher._fetch_and_aggregate)
     assert "partner: int = 0" in agg_src
-    assert '"partnerCode": partner' in agg_src
+    req_src = inspect.getsource(cmod.ComtradeFetcher._request_year)
+    assert '"partnerCode": partner' in req_src
 
 
 def test_fetch_china_exports_still_global_partner_0():
@@ -355,10 +300,12 @@ def test_annual_fetch_uses_partner_0_global():
     import inspect
     from tools.comtrade_client import ComtradeFetcher
     src = inspect.getsource(ComtradeFetcher.fetch_lifecycle_batch)
-    # 年度拉取块应含 partnerCode=0（全球）
-    assert '"partnerCode": 0' in src
-    # fallback 也用 partner=0
-    assert "partner=0" in src
+    # 年度总额用 partner=0（全球口径）请求
+    assert "self._request_annual(numeric, 0, yr, hs_code)" in src
+    # 全球季度序列同样用 partner=0
+    assert "partner=0, country_code=cc" in src
+    annual_src = inspect.getsource(ComtradeFetcher._request_annual)
+    assert '"partnerCode": partner' in annual_src
 
 
 # ── 11. 生命周期判定：正增长率必须判 growing，不可误判 declining ──
@@ -477,20 +424,20 @@ def test_frontend_no_division_by_zero_single_point():
     assert x == pad  # 不抛异常即可
 
 
-# ── 13. 真实 API 冒烟测试（仅在配置真实 key 时运行）──
+# ── 13. 真实 API 冒烟测试 ──
+# 仅在 BIZDIG_REAL_API=1 且配置了 COMTRADE_API_KEY 时运行；real_api_budget 夹具先读取
+# 当日已用额度（剩余不足 50 次则跳过），并把单次运行的真实接口调用限制在 20 次以内。
 
-@pytest.mark.skipif(
-    not os.environ.get("COMTRADE_API_KEY"),
-    reason="COMTRADE_API_KEY 未配置，跳过真实 Comtrade API 测试",
-)
-def test_fetch_china_exports_real_api_smoke():
-    """真实 API 冒烟测试：拉取 HS 850760 中国全球出口（消耗 1 次真实调用）。"""
+
+def test_fetch_china_exports_real_api_smoke(real_api_budget):
+    """真实 API 冒烟测试：拉取 HS 850760 中国全球出口。"""
     from tools.comtrade_client import ComtradeFetcher
 
-    f = ComtradeFetcher()
+    f = ComtradeFetcher(api_key=os.environ["COMTRADE_API_KEY"])
     result = f.fetch_china_exports("850760")
     assert "quarterly_data" in result
     assert result["data_source"] in ("UNComtrade_API", "unavailable")
+    assert real_api_budget["n"] <= 20
 
 
 if __name__ == "__main__":

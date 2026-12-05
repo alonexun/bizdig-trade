@@ -64,6 +64,13 @@ def _record(tool: str, start: float, comtrade_before: int,
         else:
             cache_hit = None
         comtrade_calls = max(0, _comtrade_count() - comtrade_before)
+        if ok and isinstance(result, dict):
+            # 工具因拉取额度用完而降级：同一行记 ok=0 + err，供统计识别用完额度的用户
+            fetch_quota = result.get("fetch_quota")
+            if isinstance(fetch_quota, dict) and fetch_quota.get("error") == "fetch_quota_exceeded":
+                ok = False
+                err = (f"fetch_quota_exceeded ({fetch_quota.get('used_today')}/"
+                       f"{fetch_quota.get('daily_limit')})")
         store.log_call(
             api_key=get_api_key(), tool=tool, duration_ms=duration_ms,
             cache_hit=cache_hit, comtrade_calls=comtrade_calls, ok=ok, err=err)

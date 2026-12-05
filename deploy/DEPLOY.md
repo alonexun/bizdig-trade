@@ -1,4 +1,4 @@
-# BizDig Trade 服务端部署手册（v1）
+# BizDig Trade 服务端部署手册（v1.2.0）
 
 > 适用环境：Ubuntu 22.04 / Debian 12，已有域名且 DNS 已解析到本机。
 > 架构：客户端 → **nginx (443, HTTPS)** → `127.0.0.1:8800`（FastMCP Streamable HTTP），
@@ -13,7 +13,7 @@
 |---|---|
 | `deploy/bizdig-trade.service` | systemd 单元（本仓库自带，复制即用） |
 | `deploy/nginx-bizdig-trade.conf` | nginx 站点配置（本仓库自带，改 3 处占位符） |
-| `deploy/env.example` | `.env` 模板（五个环境变量，含免费额度） |
+| `deploy/env.example` | `.env` 模板（环境变量，含免费额度与拉取额度） |
 | 运行用户 | 系统用户 `bizdig`（无登录 shell） |
 | 部署目录 | `/opt/bizdig-trade`（代码 + venv + .env + data） |
 
@@ -63,7 +63,20 @@ scp -r <私有备份目录>\data-export\* xinolyn-ops:/tmp/
 sudo mkdir -p /opt/bizdig-trade/data/export
 sudo cp /tmp/*.json /opt/bizdig-trade/data/export/
 sudo chown -R bizdig:bizdig /opt/bizdig-trade/data/export
-ls -la /opt/bizdig-trade/data/export    # 应看到 hs_code_dict.json 等 6 个文件
+ls -la /opt/bizdig-trade/data/export    # 应看到 hs_code_dict.json 等 6 个基础字典
+
+v1.2.0 起另有 2 个内部数据文件，同样不随仓库分发，需单独同步（构建方式见根 README）：
+
+| 文件 | 用途 | 构建 |
+|---|---|---|
+| `cluster_counts.json` | 产业集群"城市 × 行业"园区数排名（`bt_industry_map`、`bt_report`） | `python -m tools.build_cluster_counts` |
+| `cbam_codes.json` | 欧盟碳关税覆盖清单与默认排放值（`bt_cbam`、`bt_report`），每季度复核 | `python -m tools.build_cbam_data` |
+
+```powershell
+scp cluster_counts.json cbam_codes.json xinolyn-ops:/tmp/
+```
+
+缺少这两个文件时服务照常启动：产业集群回退为每行业前 5 个城市，碳关税返回"数据文件待同步"的降级结果。
 ```
 
 没有这些文件服务也能启动，但匹配类工具只会返回空结果。数据字典每次更新后都要重复这一步。
@@ -115,7 +128,11 @@ sudo chmod 600 .env
 | `BIZDIG_PORT` | 监听端口，默认 8800；改了须同步改 nginx 的 `proxy_pass` |
 | `BIZDIG_API_KEYS` | `X-API-Key` 白名单（逗号分隔）；**推荐留空**，改用下面命令生成 |
 | `BIZDIG_DAILY_LIMIT_PER_KEY` | 每免费 Key 每日工具调用上限，默认 20；**公共实例务必保持开启**（服务端共享单个 Comtrade key 的 450 次/日配额）；<=0 不限制 |
-| `BIZDIG_CACHE_DIR` | 运行时缓存目录（Comtrade 缓存 + 每日配额计数），默认 `data/cache/`，一般不改 |
+| `BIZDIG_FETCH_LIMIT_PER_KEY` | 每免费 Key 每日**拉取次数**上限（未命中收费），默认 3；<=0 不限制。已入库的贸易数据免费读，只有需要向 UN Comtrade 拉取未入库数据时每次消耗 1 次 |
+| `BIZDIG_CONTACT_EMAIL` | 拉取额度用完时返回给用户的联系邮箱（引导提额/购买）；不配则提示联系服务方 |
+| `BIZDIG_FETCH_BUDGET_SEC` | 工具等待 UN Comtrade 拉取的时间上限（秒），默认 20，允许 5 到 120，非法值回退 20。超时后拉取在后台继续写入贸易数据库，下次查询直接读库 |
+| `BIZDIG_TRADE_DB` | 贸易数据库路径，默认 `data/trade_cache.sqlite`（按时期长期保存拉取到的贸易数据）；一般不改 |
+| `BIZDIG_CACHE_DIR` | 运行时目录（每日配额计数 + 碳价日缓存），默认 `data/cache/`，一般不改 |
 | `BIZDIG_SIGNUP_ENABLED` | 自助申请 API Key 总开关，默认关闭；公共实例设为 `1` 开放 `https://<域名>/signup` |
 | `BIZDIG_SIGNUP_IP_PER_DAY` | 同一 IP 每日申请上限，默认 3 |
 | `BIZDIG_SIGNUP_DAILY_CAP` | 全部用户每日申请总上限，默认 50 |
@@ -130,17 +147,22 @@ sudo -u bizdig .venv/bin/python -m metering.gen_key "首个用户"
 ```
 
 > 鉴权规则：有效 key 集合 = `BIZDIG_API_KEYS` 环境变量 ∪ `api_keys` 表；两边都为空 = 完全不鉴权（公网部署务必至少生成一个 key）。
-> 额度规则：每免费 Key 每日默认 20 次工具调用（超出当日返回降级结果、UTC 0 点重置）；给自己/付费用户调大或设 `<=0` 放开。
+> 额度规则（三层）：
+> 1. 每 Key 每日默认 20 次工具调用（超出当日返回降级结果、UTC 0 点重置）；
+> 2. 每 Key 每日默认 3 次**拉取额度**（未命中收费）：读取已入库数据不消耗；需要向 UN Comtrade 拉取尚未入库的数据时消耗 1 次，拉取到的数据长期入库、之后任何人查询同一数据都免费；
+> 3. 全局 UN Comtrade 接口每日 450 次软上限（所有 Key 共享）。
 
 **按 Key 提额**（线下收款后给某个 Key 单独调高，不动全局默认，也不动该 Key 的标签）：
 
 ```bash
-sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit 500   # 每日 500 次；0 = 不限
-sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit default  # 恢复默认
-sudo -u bizdig .venv/bin/python -m metering.gen_key "付费客户" --limit 500            # 新签发时就指定
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit 500          # 每日调用 500 次；0 = 不限
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --limit default      # 调用次数恢复默认
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --fetch-limit 50     # 每日拉取 50 次；0 = 不限
+sudo -u bizdig .venv/bin/python -m metering.gen_key --key <完整Key> --fetch-limit default  # 拉取次数恢复默认
+sudo -u bizdig .venv/bin/python -m metering.gen_key "付费客户" --limit 500 --fetch-limit 50   # 新签发时同时指定
 ```
 
-> 提额要保守：服务端共享单个 Comtrade key 的 450 次/日软限，一个高额度 Key 的缓存未命中调用就可能吃光当日配额（超限工具降级不报错）。
+> 提额要保守：服务端共享单个 Comtrade key 的 450 次/日软限，一个高额度 Key 的缓存未命中调用就可能吃光当日配额（超限工具降级不报错）。拉取额度转嫁的是接口额度成本：新数据第一次被查询时才消耗接口额度，之后永久入库。
 
 ## 5. systemd 安装、启动与防火墙
 
@@ -272,7 +294,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST https://<域名>/mcp   # 无 Ke
 预期：`/signup` 与 `/icon.svg` 均 200，`/mcp` 无 Key 仍 401。返回 404 说明 nginx 还没合并这两个 location（见第 6 节）。
 冒烟签发的 Key 可事后用 `python -m metering.gen_key --key <Key> --limit default` 管理，或在库里直接删除。
 
-**⑥ 客户端接入**：按根 README「一、WorkBuddy 个人用户接入指引」配置地址 `https://<域名>/mcp` 与 `X-API-Key`，确认 6 个 `bt_` 工具可见。
+**⑥ 客户端接入**：按根 README「一、WorkBuddy 个人用户接入指引」配置地址 `https://<域名>/mcp` 与 `X-API-Key`，确认 9 个 `bt_` 工具可见。
 
 ## 8. 日常运维
 
@@ -314,19 +336,33 @@ systemctl status bizdig-trade --no-pager                   # 确认拉起
 >
 > 现网实际布局：SSH 别名 `xinolyn-ops`（`~/.ssh/config`），部署目录 `/opt/bizdig-trade`，站点配置 `/etc/nginx/sites-enabled/des-hy.com.conf`，服务端口 **8810**。
 
-**备份数据（`data/` 下的 SQLite，含 key 表与用量记录）：**
+**备份数据（`data/` 下的 SQLite，含 key 表、用量记录与已入库的贸易数据）：**
 
 ```bash
 sudo mkdir -p /var/backups/bizdig
 # 在线安全备份（sqlite3 .backup，不停服）
 sudo sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdig/metering-$(date +%F).sqlite'"
+# 贸易数据库：按时期保存的 UN Comtrade 数据（每次拉取都消耗接口额度，丢了要重新拉）
+sudo sqlite3 /opt/bizdig-trade/data/trade_cache.sqlite ".backup '/var/backups/bizdig/trade_cache-$(date +%F).sqlite'"
 ```
 
 建议 crontab 每日备份（`sudo crontab -e`）：
 
 ```
 30 3 * * * sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdig/metering-$(date +\%F).sqlite'"
+30 3 * * * sqlite3 /opt/bizdig-trade/data/trade_cache.sqlite ".backup '/var/backups/bizdig/trade_cache-$(date +\%F).sqlite'"
 ```
+
+> **首次升级到 v1.2.0**：服务启动时会把旧的 JSON 拉取缓存 `data/cache/comtrade_cache.json` 自动导入 `trade_cache.sqlite`，导入后该文件改名为 `comtrade_cache.json.migrated`（停用）。7 天内已导入的数据直接使用；超过 7 天后，最近两个时期会在下次查询时重新核对（消耗 1 次拉取额度）。
+
+## 8b. 碳关税政策季度复核
+
+欧盟碳关税（CBAM）的覆盖范围、默认排放值和证书价格来源可能调整。**每季度首月**执行一次复核（清单也见根 README「碳关税季度复核清单」）：
+
+1. 按官方来源核对覆盖范围（Regulation (EU) 2023/956 附件一及后续修订）、默认排放值、证书价格来源是否有变化；
+2. 无变化：`python -m tools.build_cbam_data --confirm-reviewed`（刷新复核时间，下次复核时间顺延一个季度）；
+3. 有变化：更新 `data/cbam_sources/` 下的来源文件后，`python -m tools.build_cbam_data --policy-version <年份>Q<季度>`；
+4. 把重新生成的 `data/export/cbam_codes.json` 按第 2b 节同步到服务器并重启服务。
 
 ## 9. 故障排查表
 
@@ -339,7 +375,9 @@ sudo sqlite3 /opt/bizdig-trade/data/metering.sqlite ".backup '/var/backups/bizdi
 | **/signup 或 /icon.svg 返回 404** | nginx 缺对应 location，请求落到了同域名的其他站点 | 按第 6 节把 `location = /signup`、`location = /icon.svg` 合并进现网 server 块后 `nginx -t && systemctl reload nginx` |
 | **自助申请所有人同时 429** | nginx 没透传 `X-Real-IP`，所有用户被算成同一个 IP | `/signup` 段补上 `proxy_set_header X-Real-IP $remote_addr;` |
 | **工具返回 quota_exceeded** | 该 Key 当日免费额度用完（默认 20 次） | 属预期，UTC 0 点重置；付费用户用 `gen_key --key <Key> --limit N` 提额（第 4 节） |
+| **工具返回 fetch_quota_exceeded** | 该 Key 当日拉取额度用完（默认 3 次），且查询的数据尚未入库 | 属预期；已有入库数据仍可读。需要更多拉取额度用 `gen_key --key <Key> --fetch-limit N`，用完的用户见 `metering.stats` 的「拉取额度」一节 |
+| **工具返回"响应缓慢"** | UN Comtrade 接口在等待上限内未返回 | 属预期；拉取在后台继续并写入贸易数据库，稍后重试将直接读库、不再消耗拉取额度。可用 `BIZDIG_FETCH_BUDGET_SEC`（5-120 秒）调长等待 |
 
-## 10. v1.1 预留（计费上线）
+## 10. 后续版本：计费上线（v1.1 预留位）
 
-免费额度拦截已随 v1 上线（`BIZDIG_DAILY_LIMIT_PER_KEY`，见第 4 节），自助申请与按 Key 提额已就绪。判断要不要做付费，看 `python -m metering.stats` 里的「免费额度撞顶信号」：有 Key 撞到免费上限（明细里带联系方式）说明存在提额需求。v1.1 收费版在此之上叠加**支付与订阅**（兑换码/微信支付 → 按 Key 分档额度：Free 20 次/日、Pro 更高），部署拓扑完全不变：systemd 单元、nginx 配置、`.env` 变量、备份与更新流程全部沿用。上线时的动作仅是：`git pull` + `systemctl restart bizdig-trade`（见第 8 节更新流程）。
+免费额度拦截已随 v1 上线（`BIZDIG_DAILY_LIMIT_PER_KEY`，见第 4 节），自助申请与按 Key 提额已就绪。v1.2.0 在此之上加入**拉取额度（未命中收费）**：读取已入库数据免费，需要向 UN Comtrade 拉取新数据时按密钥计次（默认 3 次/日，`gen_key --fetch-limit` 可单独调高）。判断要不要做付费，看 `python -m metering.stats` 里的两处信号：「免费额度撞顶信号」（调用次数用完的用户）与「拉取额度」（拉取次数用完的用户，明细带联系方式）。计费版本接入支付后，只需按套餐用 `--fetch-limit` 给密钥分配拉取次数，工具与数据库结构都不需要再改；部署拓扑完全不变：systemd 单元、nginx 配置、`.env` 变量、备份与更新流程全部沿用。

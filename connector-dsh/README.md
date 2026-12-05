@@ -87,7 +87,7 @@ git push origin add-bizdig-trade
 
 - **官方来源**：服务页面 `https://des-hy.com/signup`（含 MCP 接入配置），代码仓库 `https://github.com/alonexun/bizdig-trade`
 - **鉴权方式**：`api-key`，请求头 `X-API-Key`
-- **使用范围**：6 个只读工具，无写入或删除副作用；每个 Key 每日 20 次免费调用，无付费档
+- **使用范围**：9 个只读工具，无写入或删除副作用；每个 Key 每日 20 次免费调用、3 次贸易数据拉取（已入库的数据不限），无付费档
 - **图标来源**：本项目自有品牌，文件在仓库 `connector/icon.svg`
 - **验收方式**：需要凭据，`probeStatus` 保持 `unverified`；测试 Key 私下提供，不写进 PR
 
@@ -116,7 +116,7 @@ sudo -u bizdig .venv/bin/python -m metering.gen_key "dsh-registry-review" --limi
 1. DSH 安装 `dsh-mcp-connector` 插件（`dsh plugin --profile web add dsh-mcp-connector`），打开「MCP 连接器」市场
 2. 「调研分析」分类下找到 **BizDig 贸易分析**，图标与简介正常
 3. 点「自助申请 API Key」能打开 `https://des-hy.com/signup` 并申请到 Key
-4. 回到卡片填入 Key，连接状态变为可用，工具列表出现 6 个 `bt_` 工具（前缀 `mcp__bizdig-trade__`）
+4. 回到卡片填入 Key，连接状态变为可用，工具列表出现 9 个 `bt_` 工具（前缀 `mcp__bizdig-trade__`）
 5. 依次提问，确认 Agent 调用了对应工具：
    - 「锂电池的 HS 编码是什么？」→ `bt_hs_match`
    - 「锂电池出口东南亚，先筛选几个候选市场」→ `bt_market_screen`
@@ -129,3 +129,14 @@ sudo -u bizdig .venv/bin/python -m metering.gen_key "dsh-registry-review" --limi
 ## 更新卡片
 
 服务地址、鉴权方式或品牌信息变化时，改本目录的 `bizdig-trade.json`，再向 Registry 提更新 PR 修改原来的 `connectors/bizdig-trade.json`。不要新建 `id` 绕过兼容性。
+
+### 待同步：工具数量变化（v1.2.0）
+
+连接器目录 PR #142 提交时，卡片描述写的是 **6 个工具**。v1.2.0 起服务提供 **9 个工具**（新增 `bt_hs_browse`、`bt_cbam`、`bt_report`），并新增"拉取额度"的计费规则说明。需要向 Registry 提一个更新 PR，把下列内容与仓库内的 `connector-dsh/bizdig-trade.json` 保持一致：
+
+- `summary` 与 `description`：6 个只读工具 → 9 个只读工具，补充碳关税测算与出口市场报告；
+- `tags`：增加"碳关税"；
+- `auth.credentialDescription`：补充"3 次贸易数据拉取"的说明；
+- `prompts`：增加"欧盟碳关税"与"出口市场报告"两条示例。
+
+服务端的工具列表由部署的版本决定，卡片描述只是文案；更新 PR 未合并前，用户连接后看到的仍是服务实际提供的 9 个工具。
