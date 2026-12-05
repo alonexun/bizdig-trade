@@ -218,6 +218,37 @@ def load_default_sheet(wb, title: str) -> dict[str, dict]:
     return out
 
 
+def load_benchmarks(path: Path) -> dict[str, dict]:
+    """读取委员会正式期 CBAM 基准值表（Implementing Regulation (EU) 2025/2620 附件）。
+
+    → {cn_code: {"a": [{"value", "route"}, ...], "b": [...]}}
+    a = A 列（按实际排放值申报时，按生产工艺路线取值）；b = B 列（按默认值申报时取值）。
+    同一编码的多条工艺路线各占一行（CN 编码列为空的续行）；数值为 0 的行不计入。
+    """
+    wb = _open_workbook(path)
+    try:
+        ws = wb["Benchmarks"] if "Benchmarks" in wb.sheetnames else wb[wb.sheetnames[0]]
+        out: dict[str, dict] = {}
+        current = ""
+        for row in ws.iter_rows(min_row=2, max_col=6, values_only=True):
+            if not row or all(v is None for v in (row[2], row[4])):
+                continue
+            code = norm_code(row[0])
+            if code:
+                current = code
+            if len(current) not in _VALID_CODE_LENGTHS:
+                continue
+            entry = out.setdefault(current, {"a": [], "b": []})
+            for value, route, column in ((row[2], row[3], "a"), (row[4], row[5], "b")):
+                number = _num(value)
+                if isinstance(number, float) and number > 0:
+                    entry[column].append({"value": round(number, 6),
+                                          "route": str(route).strip() if route else ""})
+        return out
+    finally:
+        wb.close()
+
+
 def _resolve(table: dict[str, dict], code: str, origin: str) -> dict | None:
     """在一张默认值表中求某编码的默认值，没有返回 None。
 
@@ -400,6 +431,18 @@ def build_payload(sources_dir: Path, as_of: date, policy_version: str) -> dict:
         "verification": cfg.get("verification", []),
         "goods": goods,
     }
+    # 免费配额调整：按年份的 CBAM 调整系数、跨行业修正系数与基准值表
+    free_allocation = dict(cfg.get("free_allocation") or {})
+    bench_src = next((s for s in cfg.get("sources", []) if s.get("role") == "benchmarks"), None)
+    if free_allocation and bench_src and (sources_dir / bench_src["file"]).exists():
+        free_allocation["benchmark_source"] = {
+            "title": bench_src.get("title", ""), "number": bench_src.get("number", ""),
+            "url": bench_src.get("url", ""), "legal_text_url": bench_src.get("legal_text_url", ""),
+            "checked": bench_src.get("checked", ""),
+        }
+        payload["free_allocation"] = free_allocation
+        payload["benchmarks"] = load_benchmarks(sources_dir / bench_src["file"])
+        print(f"[cbam] benchmarks={len(payload['benchmarks'])} 个 CN 编码")
     # content_hash 只覆盖数据内容，不含版本号和复核日期，供 --confirm-reviewed 判断“是否有变化”
     body = {k: v for k, v in payload.items() if k not in ("policy_version", "reviewed_at", "next_review")}
     payload["content_hash"] = hashlib.sha256(

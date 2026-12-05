@@ -22,7 +22,12 @@ fetch_price=False 时不发任何网络请求，只用缓存价格；没有缓�
           加成比例 m = default_intensity.markup，排放强度区间 = [L × (1 + m), H × (1 + m)]，
           每吨成本区间 = [L × (1 + m) × P, H × (1 + m) × P]
           区间来自同一编码下不同细分商品的默认值高低不同；只有一个取值时上下限相同。
-  总成本 = 每吨成本 × 重量_吨。以上均为未扣除 EU ETS 免费配额调整和第三国已付碳价的上限估算。
+  免费配额调整（Regulation (EU) 2023/956 第 31 条，数据文件含 free_allocation 与 benchmarks 时计入）：
+          每吨扣减量 SEFA = CBAM 调整系数（按年份）× 跨行业修正系数 × 该商品的基准值，
+          计费排放强度 = max(0, 排放强度 − SEFA)，每吨成本 = 计费排放强度 × P；
+          按默认值申报时基准值取 B 列，按实际排放值申报时取 A 列；同一编码有多条工艺路线时
+          下限按最大基准值、上限按最小基准值。调整前的成本保留在“免费配额调整”块的“调整前每吨成本区间_eur”。
+  总成本 = 每吨成本 × 重量_吨。以上仍未扣除已在第三国支付的碳价（第 9 条），实际应清缴数量以进口商申报为准。
 
 风险等级（按排放强度上界分档，tCO2e / 吨产品；阈值取 rules.risk_thresholds_tco2_per_t）
   高：≥ 4.0    中：2.0 – 4.0    低：< 2.0    不适用：不覆盖、目的国不适用或无法估算
@@ -251,6 +256,50 @@ def _cost(lo: float, hi: float, price: float | None) -> list[float] | None:
     return None if price is None else [round(lo * price, 2), round(hi * price, 2)]
 
 
+def _benchmark_values(benchmarks: dict, code: str, column: str) -> list[float] | None:
+    """取匹配编码的基准值列表：先按 8/6/4 位精确匹配，否则取该前缀下全部 8 位编码的基准值。"""
+    entries = None
+    for n in (8, 6, 4):
+        if len(code) >= n and code[:n] in benchmarks:
+            entries = [benchmarks[code[:n]]]
+            break
+    if entries is None:
+        # 匹配到 4/6 位编码而基准值表按 8 位编码给出：取该前缀下全部编码的基准值
+        entries = ([e for key, e in benchmarks.items() if key.startswith(code)]
+                   if len(code) < 8 else [])
+    out = [v.get("value") for e in entries for v in (e.get(column) or [])
+           if isinstance(v.get("value"), (int, float)) and v.get("value") > 0]
+    return out or None
+
+
+def _free_allocation(data: dict, code: str, policy_year: str, use_actual: bool) -> dict | None:
+    """免费配额调整的参数与每吨扣减量区间；缺少配置或该商品没有基准值时返回 None。"""
+    fa = data.get("free_allocation") or {}
+    benchmarks = data.get("benchmarks") or {}
+    if not fa or not benchmarks:
+        return None
+    values = _benchmark_values(benchmarks, code, "a" if use_actual else "b")
+    if not values:
+        return None
+    try:
+        year = max(int(policy_year[:4]) if policy_year[:4].isdigit() else datetime.now(timezone.utc).year,
+                   int(fa.get("first_year") or 2026))
+    except ValueError:
+        year = datetime.now(timezone.utc).year
+    factor = (fa.get("cbam_factor") or {}).get(str(year), fa.get("cbam_factor_default_after_last_year", 0.0))
+    factor = _number(factor, allow_zero=True) or 0.0
+    cscf = _number((fa.get("cscf") or {}).get(str(year), (fa.get("cscf") or {}).get("default")), allow_zero=True) or 0.0
+    scale = factor * cscf
+    return {
+        "年份": year,
+        "cbam调整系数": round(factor, 4),
+        "跨行业修正系数": round(cscf, 4),
+        "基准值来源": "A 列（实际排放值对应的工艺路线基准）" if use_actual else "B 列（默认值对应的基准）",
+        "基准值区间_tCO2每吨": [round(min(values), 6), round(max(values), 6)],
+        "每吨扣减量区间_tCO2": [round(scale * min(values), 6), round(scale * max(values), 6)],
+    }
+
+
 def _source_list(data: dict) -> list[dict]:
     out = [{"title": s.get("title", ""), "url": s.get("url", "")}
            for s in data.get("sources", []) if isinstance(s, dict)]
@@ -411,12 +460,35 @@ def assess_cbam(hs_code: str, country: str, weight_tons: float | None = None,
         if per_ton:
             p = price["price_eur_per_t"]
             if per_ton[0] != per_ton[1]:
-                notes.append(f"每吨成本 = 排放强度 × CBAM 证书价格 {p} 欧元/吨CO2e，即 {per_ton[0]}–{per_ton[1]} 欧元/吨产品"
+                notes.append(f"调整前每吨成本 = 排放强度 × CBAM 证书价格 {p} 欧元/吨CO2e，即 {per_ton[0]}–{per_ton[1]} 欧元/吨产品"
                              "（下限按最低排放强度、上限按最高排放强度）")
             else:
-                notes.append(f"每吨成本 = 排放强度 × CBAM 证书价格 {p} 欧元/吨CO2e = {per_ton[0]} 欧元/吨产品")
-            notes.append("以上为上限估算：未扣除 EU ETS 免费配额调整（条例第 31 条）和已在第三国支付的碳价（第 9 条），"
-                         "实际应清缴的证书数量以欧盟进口商的申报为准")
+                notes.append(f"调整前每吨成本 = 排放强度 × CBAM 证书价格 {p} 欧元/吨CO2e = {per_ton[0]} 欧元/吨产品")
+            fa_block = None
+            if good.get("sector") not in ((data.get("free_allocation") or {}).get("sectors_without_benchmark") or []):
+                fa_block = _free_allocation(data, code, policy_year, actual is not None)
+            if fa_block:
+                deduction_lo, deduction_hi = fa_block["每吨扣减量区间_tCO2"]
+                net_lo, net_hi = max(0.0, lo - deduction_hi), max(0.0, hi - deduction_lo)
+                net = _cost(net_lo, net_hi, p)
+                fa_block["调整前每吨成本区间_eur"] = per_ton
+                fa_block["计费排放强度区间_tCO2每吨"] = [round(net_lo, 4), round(net_hi, 4)]
+                fa_block["note"] = (
+                    f"每吨成本已扣除欧盟免费配额调整：按 {fa_block['年份']} 年 CBAM 调整系数 "
+                    f"{fa_block['cbam调整系数']:.1%} × 跨行业修正系数 {fa_block['跨行业修正系数']:g} × "
+                    f"基准值 {fa_block['基准值区间_tCO2每吨'][0]}–{fa_block['基准值区间_tCO2每吨'][1]} tCO2e/吨，"
+                    f"每吨扣减 {deduction_lo}–{deduction_hi} tCO2e"
+                    + ("（下限按最大基准值、上限按最小基准值）" if deduction_lo != deduction_hi else ""))
+                result["免费配额调整"] = fa_block
+                if net:
+                    per_ton = net
+                    result["每吨成本区间_eur"] = net
+                notes.append(fa_block["note"])
+                notes.append("未扣除已在出口国支付的碳价（条例第 9 条，需由进口商举证），"
+                             "实际应清缴的证书数量以欧盟进口商的申报为准")
+            else:
+                notes.append("该商品没有可用的免费配额基准值，每吨成本未扣除 EU ETS 免费配额调整（条例第 31 条）；"
+                             "也未扣除已在出口国支付的碳价（第 9 条），实际应清缴的证书数量以欧盟进口商的申报为准")
         else:
             result["degraded"] = True
             notes.append(NO_PRICE_NOTE[bool(fetch_price)])
@@ -428,6 +500,8 @@ def assess_cbam(hs_code: str, country: str, weight_tons: float | None = None,
         total = None if per_ton is None else [round(per_ton[0] * weight, 2), round(per_ton[1] * weight, 2)]
         if total:
             basis = "按实际排放强度计算" if actual is not None else "按默认排放值估算"
+            if "免费配额调整" in result:
+                basis += "，已扣除欧盟免费配额调整"
             span = f"{total[0]}–{total[1]} 欧元" if total[0] != total[1] else f"{total[0]} 欧元"
             total_note = f"{basis}：重量 {weight:g} 吨 × 每吨成本，总成本约 {span}"
         elif actual is None and dv is None:

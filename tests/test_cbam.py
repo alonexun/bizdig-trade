@@ -176,6 +176,87 @@ def test_weight_only_uses_default_and_mentions_estimate(tmp_path, monkeypatch):
     assert res["排放值来源"] == "默认值" and "仅为估算" in res["说明"]
 
 
+# ── 免费配额调整 ──
+
+FA = {"first_year": 2026, "cbam_factor": {"2026": 0.975}, "cbam_factor_default_after_last_year": 0.0,
+      "cscf": {"default": 1.0}, "sectors_without_benchmark": ["electricity"]}
+BENCH = {
+    "72085100": {"a": [{"value": 1.0, "route": ""}],
+                 "b": [{"value": 1.4, "route": "(A)"}, {"value": 0.4, "route": "(B)"}]},
+    "72085200": {"a": [], "b": [{"value": 0.6, "route": ""}]},
+    "25231000": {"a": [{"value": 0.7, "route": ""}], "b": [{"value": 0.666, "route": ""}]},
+}
+
+
+def _fa_data(**overrides) -> dict:
+    return _data(free_allocation=FA, benchmarks=BENCH, **overrides)
+
+
+def test_free_allocation_deducts_benchmark_on_default_values(tmp_path, monkeypatch):
+    """按默认值：扣减量 = 调整系数 × 修正系数 × 基准值（B 列），成本按扣减后的排放强度计算。"""
+    _install_data(tmp_path, monkeypatch, _fa_data())
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("7208", "DE", weight_tons=100)
+    gross = round(3.187 * 1.1, 4)                         # 3.5057
+    fa = res["免费配额调整"]
+    assert fa["年份"] == 2026 and fa["cbam调整系数"] == 0.975 and fa["跨行业修正系数"] == 1.0
+    # 7208 下两个 8 位编码的 B 列基准值 1.4 / 0.4 / 0.6 → 下限按最大、上限按最小
+    assert fa["基准值区间_tCO2每吨"] == [0.4, 1.4]
+    assert fa["每吨扣减量区间_tCO2"] == [round(0.975 * 0.4, 6), round(0.975 * 1.4, 6)]
+    assert fa["调整前每吨成本区间_eur"] == [round(gross * PRICE, 2)] * 2
+    assert res["每吨成本区间_eur"] == [round((gross - 0.975 * 1.4) * PRICE, 2),
+                                        round((gross - 0.975 * 0.4) * PRICE, 2)]
+    assert res["总成本"]["成本区间_eur"] == [round(x * 100, 2) for x in res["每吨成本区间_eur"]]
+    assert "已扣除欧盟免费配额调整" in res["总成本"]["说明"]
+    assert "未扣除已在出口国支付的碳价" in res["说明"]
+    assert res["风险等级"] == "中"                        # 风险等级仍按调整前的排放强度（3.5）
+
+
+def test_free_allocation_uses_column_a_for_actual_values(tmp_path, monkeypatch):
+    _install_data(tmp_path, monkeypatch, _fa_data())
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("72085100", "DE", weight_tons=10, actual_intensity=1.5)
+    assert res["排放值来源"] == "实际值"
+    assert res["免费配额调整"]["每吨扣减量区间_tCO2"] == [0.975, 0.975]   # A 列基准值 1.0
+    assert res["每吨成本区间_eur"] == [round(0.525 * PRICE, 2)] * 2
+
+    # 扣减量大于排放强度时计费排放强度为 0，不出现负数
+    res = cbam.assess_cbam("72085100", "DE", weight_tons=10, actual_intensity=0.5)
+    assert res["每吨成本区间_eur"] == [0.0, 0.0]
+    assert res["免费配额调整"]["计费排放强度区间_tCO2每吨"] == [0.0, 0.0]
+
+
+def test_free_allocation_not_applied_without_benchmark_or_for_electricity(tmp_path, monkeypatch):
+    _install_data(tmp_path, monkeypatch, _fa_data())
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("25232100", "DE")               # 该编码在基准值表中没有条目
+    assert "免费配额调整" not in res and "未扣除 EU ETS 免费配额调整" in res["说明"]
+    assert res["每吨成本区间_eur"] == [round(1.39 * 1.1 * PRICE, 2)] * 2
+
+    res = cbam.assess_cbam("27160000", "DE")               # 电力没有按吨计的基准值
+    assert "免费配额调整" not in res
+
+
+def test_free_allocation_factor_follows_policy_year(tmp_path, monkeypatch):
+    """2034 年起调整系数为 0：不再扣减，成本回到调整前。"""
+    _install_data(tmp_path, monkeypatch, _fa_data(policy_version="2034Q1"))
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("25231000", "DE")
+    assert res["免费配额调整"]["年份"] == 2034
+    assert res["免费配额调整"]["cbam调整系数"] == 0.0
+    assert res["免费配额调整"]["每吨扣减量区间_tCO2"] == [0.0, 0.0]
+    assert res["每吨成本区间_eur"] == [round(1.3 * 1.1 * PRICE, 2), round(1.39 * 1.1 * PRICE, 2)]
+
+
+def test_data_without_free_allocation_keeps_upper_bound(tmp_path, monkeypatch):
+    """旧数据文件没有 free_allocation / benchmarks：行为与之前一致（上限估算）。"""
+    _install_data(tmp_path, monkeypatch, _data())
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("7208", "DE")
+    assert "免费配额调整" not in res
+    assert res["每吨成本区间_eur"] == [round(3.187 * 1.1 * PRICE, 2)] * 2
+
+
 def test_not_covered_code(tmp_path, monkeypatch):
     _install_data(tmp_path, monkeypatch, _data())
     res = cbam.assess_cbam("8708", "DE")  # 未替换 requests.get：守卫生效，说明没有发网络请求
