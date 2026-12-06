@@ -210,15 +210,28 @@ def key_exists(key: str) -> bool:
 
 def log_call(api_key: str, tool: str, duration_ms: float,
              cache_hit: int | None, comtrade_calls: int, ok: bool,
-             err: str | None) -> None:
-    """记录一次 bt_ 工具调用（一行）。ts 由本函数生成（UTC ISO-8601）。"""
+             err: str | None) -> int:
+    """记录一次 bt_ 工具调用（一行），返回行号。ts 由本函数生成（UTC ISO-8601）。"""
     with connect() as conn:
-        conn.execute(
+        cursor = conn.execute(
             "INSERT INTO call_log(ts, api_key, tool, duration_ms, cache_hit, "
             "comtrade_calls, ok, err) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (_utc_now_iso(), api_key, tool, duration_ms, cache_hit,
              comtrade_calls, 1 if ok else 0, err),
         )
+        return int(cursor.lastrowid)
+
+
+def update_call(row_id: int, duration_ms: float, cache_hit: int | None,
+                comtrade_calls: int, ok: bool, err: str | None) -> bool:
+    """按行号回填一次调用的结果字段（ts/api_key/tool 不变）；行不存在时返回 False。"""
+    with connect() as conn:
+        cursor = conn.execute(
+            "UPDATE call_log SET duration_ms = ?, cache_hit = ?, comtrade_calls = ?, "
+            "ok = ?, err = ? WHERE id = ?",
+            (duration_ms, cache_hit, comtrade_calls, 1 if ok else 0, err, row_id),
+        )
+    return cursor.rowcount > 0
 
 
 def count_calls_today(api_key: str) -> int:

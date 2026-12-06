@@ -1,7 +1,7 @@
 ---
 name: bizdig-trade
 description: BizDig 贸易分析工具使用技能——9 个 bt_ 工具的选用时机、典型调用链、拉取额度、置信度标注与降级处理
-version: 1.2.0
+version: 1.2.1
 author: alonexun
 ---
 

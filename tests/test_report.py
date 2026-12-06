@@ -3,6 +3,7 @@
 - HTML 报告为单文件：不引用外部脚本或样式，离线可打开
 - 报告中的数值与工具返回的图数据完全一致，结构化信息以字段表展示
 - bt_report 只读已入库数据：不调用 UN Comtrade、不消耗拉取额度
+- 园区排名字典缺失时，bt_report 回退的产业集群条目带有城市名，报告的产业集群表每行都显示城市
 """
 import json
 import re
@@ -74,15 +75,17 @@ def test_html_numbers_equal_chart_data():
     """折线图数据表里的每个数值都与传入的图数据一致（None 显示为 —）。"""
     report = _sample_report()
     line = report["图表数据"]["双曲线图"]
+    line["中国全球出口"][3] = 130            # 整数类型的金额同样保留 2 位小数
     html = report_builder.build_html(report)
     fmt = report_builder.fmt_num
     for i, label in enumerate(line["标签"]):
-        row = (f"<tr><td>{label}</td><td>{fmt(line['目标国自华进口'][i])}</td>"
-               f"<td>{fmt(line['中国全球出口'][i])}</td></tr>")
+        row = (f"<tr><td>{label}</td><td>{fmt(line['目标国自华进口'][i], 'amount')}</td>"
+               f"<td>{fmt(line['中国全球出口'][i], 'amount')}</td></tr>")
         assert row in html
-    # 字段表里的数值同样来自返回数据
-    assert f"<td>{fmt(1234567.891)}</td>" in html
-    assert f"<td>{fmt(0.1234)}</td>" in html
+    assert "<td>130.00</td>" in html
+    # 字段表里的数值同样来自返回数据（关键指标"进口增长率"按百分比展示）
+    assert f"<td>{fmt(1234567.891, 'amount')}</td>" in html
+    assert "<td>12.34%</td>" in html
 
 
 def test_html_bar_chart_and_empty_sections():
@@ -94,6 +97,47 @@ def test_html_bar_chart_and_empty_sections():
 
     empty = report_builder.build_html({"图表数据": {}, "关键指标": []})
     assert "（暂无图表数据）" in empty and "（无数据）" in empty
+
+
+def test_fmt_num_formats_by_type():
+    """数值按类型格式化：金额保留 2 位小数并加千分位（整数类型的金额也一样）；增长率、份额为百分比；
+    整数不带小数位；成本区间为"下限 ~ 上限"；评分等其他小数保留 2 位小数。"""
+    fmt = report_builder.fmt_num
+    assert fmt(1234567.891) == "1,234,567.89"            # 金额：格式不变
+    assert fmt(4000, "amount") == "4,000.00"
+    assert fmt(0.412) == "0.41"                          # 评分等其他小数
+    assert fmt(0.0034, "percent") == "0.34%"             # 增长率
+    assert fmt(0.12, "percent") == "12.00%"              # 份额
+    assert fmt(41) == "41" and fmt(25000) == "25,000"    # 整数（园区数、候选市场数）
+    assert fmt([178.63, 282.81]) == "178.63 ~ 282.81"    # 成本区间
+    assert fmt(None) == "—" and fmt(True) == "是" and fmt("growing") == "growing"
+
+
+def test_html_formats_numbers_by_type():
+    """报告按类型展示数字且不改变数值：增长率、份额显示为百分比，园区数不带小数位，成本区间显示为
+    "下限 ~ 上限"，金额（含整数类型的金额）仍保留 2 位小数。"""
+    report = _sample_report()
+    report["关键指标"] += [
+        {"指标": "中国份额", "数值": 0.0034, "说明": ""},
+        {"指标": "碳关税每吨成本区间（欧元）", "数值": [178.63, 282.81], "说明": ""},
+        {"指标": "候选市场数", "数值": 7, "说明": ""},
+        {"指标": "目标国自华进口额（美元）", "数值": 1234567.891, "说明": ""},
+        {"指标": "目标国全球进口额（美元）", "数值": 4000, "说明": ""},
+    ]
+    report["图表数据"] = {"市场评分排名图": [
+        {"国家": "越南", "国家代码": "VN", "评分": 0.412, "进口规模_usd": 5000}]}
+    html = report_builder.build_html(report)
+    for cell in ("<td>12.34%</td>",                            # 进口增长率 0.1234
+                 "<td>0.34%</td>",                             # 中国份额 0.0034
+                 "<td>178.63 ~ 282.81</td>",                   # 成本区间
+                 "<td>7</td>",                                 # 候选市场数
+                 "<td>1,234,567.89</td>", "<td>4,000.00</td>",  # 金额
+                 "<td>0.41</td><td>5,000.00</td>",             # 评分；整数类型的进口规模
+                 "<td>41</td>", "<td>12</td>"):                # 园区数
+        assert cell in html
+    for wrong in ("<td>0.00</td>", "<td>41.00</td>", "<td>12.00</td>", "<td>4,000</td>",
+                  "[178.63, 282.81]"):
+        assert wrong not in html
 
 
 def test_html_escapes_markup():
@@ -209,6 +253,26 @@ def test_bt_report_top_n_and_cluster_fallback(no_network, monkeypatch):
     r2 = call_tool("bt_report", {"hs_code": HS, "country": CC})
     assert len(r2["产业集群排名"]) <= 5
     assert any("cluster_counts.json" in m["应先调用"] for m in r2["缺失数据"])
+
+
+def test_bt_report_fallback_cluster_rows_show_city_names(no_network, monkeypatch):
+    """园区排名字典缺失：回退的行业主要集聚城市使用与完整排名相同的字段名（rank / city /
+    province），报告的产业集群表每一行都显示城市名（修复前城市列为空白）。"""
+    monkeypatch.setattr(cluster_counts, "load_cluster_counts", lambda: None)
+    r = call_tool("bt_report", {"hs_code": HS, "country": CC})
+
+    clusters = r["产业集群排名"]
+    assert 1 <= len(clusters) <= 5
+    assert [c["rank"] for c in clusters] == list(range(1, len(clusters) + 1))
+    for c in clusters:
+        assert {"rank", "city", "province", "park_count"} <= set(c)
+        assert c["city"]                              # 回退条目来自 industry_keywords.json 的城市
+
+    table = r["html_report"].split("<h2>产业集群排名", 1)[1].split("</section>", 1)[0]
+    rows = re.findall(r"<tr><td>(\d+)</td><td>([^<]*)</td><td>([^<]*)</td><td>([^<]*)</td></tr>", table)
+    assert rows == [(str(c["rank"]), c["city"], c["province"], report_builder.fmt_num(c["park_count"]))
+                    for c in clusters]
+    assert all(city for _, city, _, _ in rows)
 
 
 # ── bt_industry_map 完整排名 ──

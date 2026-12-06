@@ -10,6 +10,7 @@
 
 行为:
     - 首次运行自动建表（store.connect 幂等建表 + 旧库补列，无需单独 init）
+    - 新建 key 必须提供标签；未提供时只打印用法并以状态码 2 退出，不签发 key
     - key 格式: "bt_" + 32 位小写 hex（secrets.token_hex(16)，不可预测）
     - 写入 api_keys 表并打印 key、标签、限额与创建时间
     - --limit 为非正数表示该 key 不限调用次数；--fetch-limit 为非正数表示不限拉取次数
@@ -65,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m metering.gen_key",
         description="生成 API Key，或调整已有 Key 的每日调用限额 / 拉取限额（提额）")
-    parser.add_argument("label", nargs="*", help="标签（可含空格；--key 模式忽略）")
+    parser.add_argument("label", nargs="*", help="标签（新建 key 时必填；可含空格；--key 模式忽略）")
     parser.add_argument("--limit", metavar="N|default",
                         help="每日工具调用上限；<=0 不限；default 恢复跟随全局默认")
     parser.add_argument("--fetch-limit", dest="fetch_limit", metavar="N|default",
@@ -93,7 +94,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"拉取额度: {_fmt_fetch_limit(fetch_limit)}")
         return 0
 
-    label = " ".join(args.label).strip() or "未命名"
+    label = " ".join(args.label).strip()
+    if not label:
+        parser.error('新建 key 须提供标签，例如: python -m metering.gen_key "客户名称"')
     key = generate_key(label, daily_limit=limit, fetch_limit=fetch_limit)
     print(f"key: {key}")
     print(f"label: {label}")

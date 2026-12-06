@@ -1,4 +1,4 @@
-# BizDig Trade 服务端部署手册（v1.2.0）
+# BizDig Trade 服务端部署手册（v1.2.1）
 
 > 适用环境：Ubuntu 22.04 / Debian 12，已有域名且 DNS 已解析到本机。
 > 架构：客户端 → **nginx (443, HTTPS)** → `127.0.0.1:8800`（FastMCP Streamable HTTP），
@@ -371,7 +371,7 @@ sudo sqlite3 /opt/bizdig-trade/data/trade_cache.sqlite ".backup '/var/backups/bi
 | **502 Bad Gateway** | 后端未运行，或 8800 未监听/端口不一致 | `systemctl status bizdig-trade`、`journalctl -u bizdig-trade -n 50`；`ss -tlnp | grep 8800`；核对 `.env` 的 `BIZDIG_PORT` 与 nginx `proxy_pass` 端口一致 |
 | **404 Not Found** | 路径不是 `/mcp`，或站点未启用/命中默认站点 | 客户端地址必须以 `/mcp` 结尾；确认 `sites-enabled` 软链存在、`nginx -t && systemctl reload nginx`；检查 `server_name` 是否与域名匹配 |
 | **SSE 断流 / 响应被截断 / 长时间无输出** | nginx 缓冲未关、读超时过短，或客户端侧缓冲 | 确认站点配置含 `proxy_buffering off`、`proxy_cache off`、`proxy_read/send_timeout 3600s`、`proxy_http_version 1.1` + `Connection ""`；验证用 `curl -N`；客户端保持 MCP 心跳 |
-| **401 无效的 X-API-Key** | 请求头未带 key、key 拼错，或 nginx 剥离了自定义头 | 核对客户端 `X-API-Key` 与第 4 步生成的 key；重新 `python -m metering.gen_key`；确认站点配置显式 `proxy_set_header X-API-Key $http_x_api_key;` |
+| **401 无效的 X-API-Key** | 请求头未带 key、key 拼错，或 nginx 剥离了自定义头 | 核对客户端 `X-API-Key` 与第 4 步生成的 key；重新 `python -m metering.gen_key "用户标签"`（新建密钥必须带标签）；确认站点配置显式 `proxy_set_header X-API-Key $http_x_api_key;` |
 | **/signup 或 /icon.svg 返回 404** | nginx 缺对应 location，请求落到了同域名的其他站点 | 按第 6 节把 `location = /signup`、`location = /icon.svg` 合并进现网 server 块后 `nginx -t && systemctl reload nginx` |
 | **自助申请所有人同时 429** | nginx 没透传 `X-Real-IP`，所有用户被算成同一个 IP | `/signup` 段补上 `proxy_set_header X-Real-IP $remote_addr;` |
 | **工具返回 quota_exceeded** | 该 Key 当日免费额度用完（默认 20 次） | 属预期，UTC 0 点重置；付费用户用 `gen_key --key <Key> --limit N` 提额（第 4 节） |

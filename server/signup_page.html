@@ -24,6 +24,7 @@
   input[type=text] { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
   button { font:inherit; padding:10px 18px; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; margin-top:12px; }
   button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  button:disabled { opacity:.6; cursor:default; }
   .notice { border-left:3px solid var(--accent); padding-left:12px; }
   .status { min-height:1.5em; font-size:14px; margin-top:8px; }
   .key { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:16px; word-break:break-all; user-select:all; }
@@ -86,7 +87,13 @@
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
     var contact = document.getElementById("contact").value.trim();
+    var button = form.querySelector("button[type=submit]");
+    // 请求成功或失败后恢复按钮，便于失败后重试
+    var restore = function () { button.disabled = false; button.textContent = "申请"; };
     status.textContent = "正在申请…";
+    // 提交期间禁用按钮：再次点击（双击）会签发两个 Key
+    button.disabled = true;
+    button.textContent = "正在申请…";
     fetch("/signup", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
@@ -94,10 +101,12 @@
     }).then(function (r) {
       return r.json().then(function (data) { return r.ok ? data : Promise.reject(data); });
     }).then(function (data) {
+      restore();
       document.getElementById("key-value").textContent = data.api_key;
       form.hidden = true;
       document.getElementById("result").hidden = false;
     }).catch(function (data) {
+      restore();
       status.textContent = (data && data.message) || "申请失败，请稍后重试";
     });
   });

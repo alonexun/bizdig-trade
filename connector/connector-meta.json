@@ -8,7 +8,7 @@
   "source": "bizdig-trade",
   "type": "mcp",
   "auth_mode": "token",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minWorkbuddyVersion": "4.23.0",
   "examples_zh": [
     "燃料电池出口东南亚怎么样？",

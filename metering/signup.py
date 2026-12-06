@@ -9,8 +9,8 @@
     ② 单 IP 日限 BIZDIG_SIGNUP_IP_PER_DAY 同一 IP 当日（UTC）最多申请次数，默认 3
     ③ 全局日上限 BIZDIG_SIGNUP_DAILY_CAP  当日全部申请数上限，默认 50
 
-已知残留风险（接受）: 换 IP 可绕过 ②，但受 ③ 约束；并发请求可能让实际
-签发数略超上限。
+已知残留风险（接受）: 换 IP 可绕过 ②，但受 ③ 约束；计数、签发与写入由进程内锁
+串行执行，单进程内并发请求不会超上限（多进程部署时锁不共享，仍可能略超）。
 
 客户端 IP 取值顺序: X-Real-IP（nginx 用 $remote_addr 覆盖写入，最可信）→
 X-Forwarded-For 首项 → 连接对端地址；都取不到归入 "unknown" 共享桶。
@@ -24,11 +24,15 @@ X-Forwarded-For 首项 → 连接对端地址；都取不到归入 "unknown" 共
 
 import json
 import os
+import threading
 
 from metering import gen_key, limits, store
 
 CONTACT_MAX_LEN = 100
 _UNKNOWN_IP = "unknown"
+# "按 IP 计数、全局计数、签发、写入"的进程内锁：申请在工作线程里并发处理，
+# 同一 IP 的并发请求必须逐个完成这四步，否则都会看到"还有余量"而全部签发成功
+_issue_lock = threading.Lock()
 
 
 def is_enabled() -> bool:
@@ -76,21 +80,30 @@ def issue(body: bytes, headers, peer: str | None = None) -> tuple[int, dict]:
                        f"请求体须为 JSON 对象，contact 为不超过 {CONTACT_MAX_LEN} 字符的字符串")
 
     ip = client_ip(headers, peer)
-    if store.count_signups_today(ip) >= ip_per_day():
-        return _reject(429, "ip_limit_reached", "该 IP 今日申请次数已达上限，请明日再试")
-    if store.count_signups_today() >= daily_cap():
-        return _reject(429, "daily_cap_reached", "今日申请总量已达上限，请明日再试")
+    # 计数、签发与写入在同一把锁内完成：并发申请不会一起越过单 IP 日限或全局日上限
+    with _issue_lock:
+        if store.count_signups_today(ip) >= ip_per_day():
+            return _reject(429, "ip_limit_reached", "该 IP 今日申请次数已达上限，请明日再试")
+        if store.count_signups_today() >= daily_cap():
+            return _reject(429, "daily_cap_reached", "今日申请总量已达上限，请明日再试")
 
-    key = gen_key.generate_key("自助申请", source="signup", contact=contact or None)
-    store.insert_signup(ip, key)
+        key = gen_key.generate_key("自助申请", source="signup", contact=contact or None)
+        store.insert_signup(ip, key)
     return 200, {"api_key": key, "daily_limit": limits.get_daily_limit()}
 
 
 def _parse_contact(body: bytes) -> str | None:
-    """提取 contact；请求体不合法时返回 None（空串表示未填）。"""
+    """提取 contact；请求体不合法时返回 None（空串表示未填）。
+
+    返回前剔除控制字符（换行、回车、制表符等，Unicode 类别 Cc）：联系方式会原样
+    出现在运营统计报告里，带换行的内容可以在报告里伪造一行。
+    """
+    import unicodedata
+
     try:
         data = json.loads(body.decode("utf-8")) if body else {}
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # RecursionError：JSON 嵌套过深（如整串 "["），同属请求体不合法
         return None
     if not isinstance(data, dict):
         return None
@@ -99,4 +112,4 @@ def _parse_contact(body: bytes) -> str | None:
         return ""
     if not isinstance(contact, str) or len(contact) > CONTACT_MAX_LEN:
         return None
-    return contact.strip()
+    return "".join(c for c in contact if unicodedata.category(c) != "Cc").strip()

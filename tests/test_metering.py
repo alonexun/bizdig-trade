@@ -6,7 +6,7 @@
   3. comtrade_calls 复用 _daily_call_count 差值（含缓存路径 0）
   4. 工具异常：ok=0 + err 记录后原样上抛（MCP isError）
   5. metering DB 损坏 → 工具仍正常返回（观测层吞异常）
-  6. gen_key：格式 bt_+32hex、落表、唯一、CLI
+  6. gen_key：格式 bt_+32hex、落表、唯一、CLI、无标签时退出 2 不签发
   7. 中间件：env ∪ api_keys 表，DB key 放行、无 key 401
   8. api_key ContextVar 归因（HTTP 侧同链路）
   9. stats 聚合与空库容错
@@ -163,6 +163,20 @@ def test_gen_key_cli(capsys):
     assert rc == 0
     assert "bt_" in out and "CLI 标签" in out
     assert store.key_exists(out.splitlines()[0].split("key: ")[1])
+
+
+def test_gen_key_requires_label(capsys):
+    """不带标签运行：打印用法并以状态码 2 退出，api_keys 表不新增记录；带标签时正常签发。"""
+    with pytest.raises(SystemExit) as exc:
+        gen_key.main([])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err and "标签" in err
+    assert store.get_all_keys() == []
+
+    rc = gen_key.main(["有标签的客户"])
+    assert rc == 0
+    assert [label for _, label, _ in store.get_all_keys()] == ["有标签的客户"]
 
 
 # ── 3. 中间件 env ∪ 表 ──

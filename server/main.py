@@ -35,6 +35,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
+from starlette.concurrency import run_in_threadpool  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from starlette.responses import HTMLResponse, JSONResponse, Response  # noqa: E402
 
@@ -165,7 +166,8 @@ async def signup_endpoint(request: Request) -> Response:
             return JSONResponse(
                 {"error": "invalid_request", "message": "请求体过大"}, status_code=400)
     peer = request.client.host if request.client else None
-    status, payload = signup.issue(bytes(body), request.headers, peer)
+    # 签发要读写 SQLite，放到工作线程执行，避免阻塞事件循环（与工具层同理）
+    status, payload = await run_in_threadpool(signup.issue, bytes(body), request.headers, peer)
     return JSONResponse(payload, status_code=status)
 
 if __name__ == "__main__":

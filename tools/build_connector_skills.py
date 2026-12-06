@@ -45,7 +45,7 @@ def build() -> None:
             "---\n"
             f"name: {kebab}\n"
             f"description: {description}\n"
-            "version: 1.2.0\n"
+            "version: 1.2.1\n"
             "author: alonexun\n"
             "---\n\n"
         )

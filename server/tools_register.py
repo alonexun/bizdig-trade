@@ -20,10 +20,13 @@
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as _TimeoutError
+import functools
 import os
 import threading
 
-from metering import instrument, limits, store
+import anyio
+
+from metering import instrument, limits
 from metering.instrument import instrument_tool
 from tools import cbam, cluster_counts, comtrade_client, export_compute, report_builder, trade_store
 from tools.comtrade_client import (
@@ -57,7 +60,10 @@ from tools.export_compute import (
 _DEFAULT_FETCH_BUDGET_SEC = 20.0
 _fetch_pool = ThreadPoolExecutor(max_workers=2)
 _fetch_jobs: dict[tuple, Future] = {}
-_fetch_jobs_lock = threading.Lock()
+# 已扣拉取额度、尚未提交到线程池的拉取（_fetch_credit_gate 占位，_fetch_within_budget 提交时清除）
+_fetch_reserved: set[tuple] = set()
+# 可重入锁：_fetch_credit_gate 持锁期间还要调用 _job_in_flight
+_fetch_jobs_lock = threading.RLock()
 
 
 def get_fetch_budget() -> float:
@@ -74,9 +80,11 @@ def _fetch_within_budget(fetch, job_key: tuple, budget: float | None = None):
     未完成表示仍在后台拉取；同一 job_key 进行中时不重复发起。"""
     with _fetch_jobs_lock:
         fut = _fetch_jobs.get(job_key)
-        if fut is None or fut.done():
+        if job_key in _fetch_reserved or fut is None or fut.done():
+            # 没有进行中的拉取，或 _fetch_credit_gate 已为这份数据扣过额度（占位）：由本次调用提交
             fut = _fetch_pool.submit(fetch)
             _fetch_jobs[job_key] = fut
+            _fetch_reserved.discard(job_key)
     try:
         return True, fut.result(timeout=get_fetch_budget() if budget is None else budget)
     except _TimeoutError:
@@ -84,9 +92,10 @@ def _fetch_within_budget(fetch, job_key: tuple, budget: float | None = None):
 
 
 def _job_in_flight(job_key: tuple) -> bool:
+    """同一数据的拉取是否进行中（含已扣额度、尚未提交到线程池的占位）。"""
     with _fetch_jobs_lock:
         fut = _fetch_jobs.get(job_key)
-        return fut is not None and not fut.done()
+        return job_key in _fetch_reserved or (fut is not None and not fut.done())
 
 
 def _slow_note() -> str:
@@ -100,16 +109,21 @@ def _fetch_credit_gate(tool_name: str, job_key: tuple) -> tuple[bool, dict]:
     返回 (是否可以拉取, 拉取额度块)。同一数据的拉取已在后台进行时不重复占用额度。
     """
     identity = limits._identity(instrument.get_api_key())
-    if _job_in_flight(job_key):
-        return True, {"note": "同一数据的拉取正在进行，本次直接等待其结果，不重复消耗拉取额度"}
-    allowed, used, limit = limits.check_fetch_quota(identity)
-    if not allowed:
-        return False, {
-            "error": "fetch_quota_exceeded",
-            "used_today": used, "daily_limit": limit, "reset": "UTC 0 点重置",
-            "message": limits.fetch_exhausted_message(used, limit),
-        }
-    limits.consume_fetch_credit(identity, tool_name)
+    # 判断是否进行中、检查并扣除额度在同一把锁内完成：并发调用同一份数据时只有第一个
+    # 扣额度，其余直接等待同一次拉取，不会重复扣除。拉取任务本身不在这里执行。
+    with _fetch_jobs_lock:
+        if _job_in_flight(job_key):
+            return True, {"note": "同一数据的拉取正在进行，本次直接等待其结果，不重复消耗拉取额度"}
+        allowed, used, limit = limits.check_fetch_quota(identity)
+        if not allowed:
+            return False, {
+                "error": "fetch_quota_exceeded",
+                "used_today": used, "daily_limit": limit, "reset": "UTC 0 点重置",
+                "message": limits.fetch_exhausted_message(used, limit),
+            }
+        limits.consume_fetch_credit(identity, tool_name)
+        # 占位：扣过额度后、拉取任务提交前，这份数据视为"拉取进行中"
+        _fetch_reserved.add(job_key)
     return True, limits.fetch_quota_info(identity)
 
 
@@ -140,6 +154,8 @@ def bt_hs_match(keyword: str) -> dict:
         - 置信度 = min(0.99, 匹配得分/20)，纯确定性打分；置信等级：
           >=0.75 高 / >=0.5 中 / 其余 低。
         - 无匹配时不报错：匹配结果为空列表，并在"建议"中给出改写建议。
+        - 关键词无效（规范化后为空）或超过 30 个字符（只按前 30 个字符匹配）时，
+          返回中附"说明"给出提示；正常关键词的返回不含该字段。
         - 仍无法确定时，调用 bt_hs_browse 按章节逐层查看税则品名。
     """
     kw = (keyword or "").strip()
@@ -182,7 +198,11 @@ def bt_hs_match(keyword: str) -> dict:
     elif 结果[0]["置信度"] < 0.5:
         建议 = ["匹配置信度低：请核对各结果的“税则品名”，或调用 bt_hs_browse 按章节逐层查看税则品名后再确定编码"]
 
-    return {"关键词": kw, "匹配数量": len(结果), "匹配结果": 结果, "建议": 建议}
+    result = {"关键词": kw, "匹配数量": len(结果), "匹配结果": 结果, "建议": 建议}
+    note = export_compute.keyword_match_note(kw)   # 关键词无效 / 过长时的提示，正常时为空
+    if note:
+        result["说明"] = note
+    return result
 
 
 def bt_hs_browse(chapter: str = "", heading: str | None = None) -> dict:
@@ -298,10 +318,48 @@ def bt_market_screen(hs_code: str, region: str | None = None,
 #  3. 贸易双曲线
 # ═══════════════════════════════════════════
 
+def _clean_hs_code(hs_code: str) -> str:
+    """去掉编码里的空白和点（"8507.60"、"8507 60" → "850760"）。"""
+    return "".join((hs_code or "").split()).replace(".", "")
+
+
+def _input_error(hs: str, cc: str) -> str:
+    """拉取类工具的入参校验，合法时返回空串。
+
+    编码（已去掉空白和点）必须是 4 到 10 位数字，国家必须是已支持的 ISO alpha-2 代码。
+    校验先于任何可能扣除拉取额度的步骤：不合法时不扣额度、不发请求。
+    """
+    if not (4 <= len(hs) <= 10 and hs.isascii() and hs.isdigit()):
+        return ("HS 编码无效：去掉空格和点后必须是 4 到 10 位数字（如 8507、850760），"
+                "本次不消耗拉取额度")
+    if cc not in ALPHA2_TO_NUMERIC:
+        return f"未知国家代码 {cc}，请使用 ISO alpha-2 代码（如 US/VN/JP），本次不消耗拉取额度"
+    return ""
+
+
+def _stored_used_hs_code(hs: str, cc: str, years: list[str]) -> str:
+    """库内目标国自华进口月度数据实际使用的编码。
+
+    6 位编码在库内不足 4 个月时，按回退链改用 4 位 / 2 位编码的数据，此时返回值不同于
+    请求的编码；库内没有可用的月度数据（如数据来自本地基线或旧版缓存）时返回请求的编码。
+    """
+    months, used = trade_store.monthly_read(trade_store.KIND_CC_IMPORT, hs, cc, years)
+    return used if len(months) >= 4 else hs
+
+
+def _request_failure_note(failures: int) -> str:
+    """部分请求失败（已有数据可用）时追加到说明里的文字。"""
+    return (f"有 {failures} 个请求失败，缺失的时期尚未入库；稍后重试只会补拉缺失的时期，"
+            "并再消耗 1 次拉取额度（本次已扣除的拉取额度不退还）")
+
+
 def _curves_payload(hs: str, cc: str, result: dict, source: str,
-                   degraded: bool, note: str) -> dict:
+                   degraded: bool, note: str, used_hs_code: str | None = None) -> dict:
     季度 = result.get("quarterly_data", [])
     cagr = round(_calc_growth_rate(季度), 4) if len(季度) >= 8 else None
+    used = used_hs_code or hs
+    if used != hs:
+        note += f"；库内没有 {len(hs)} 位编码的数据，实际使用 {len(used)} 位编码 {used} 的数据"
     return {
         "hs_code": hs,
         "国家代码": cc,
@@ -313,6 +371,7 @@ def _curves_payload(hs: str, cc: str, result: dict, source: str,
         "CAGR": cagr,
         "lifecycle_stage": result.get("lifecycle_stage", "unknown"),
         "data_source": source,
+        "used_hs_code": used,
         "degraded": degraded,
         "说明": note + ("" if cagr is not None else "；有效季度不足 8 期，CAGR 不可得"),
     }
@@ -337,7 +396,7 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
     """贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、年化增长率（CAGR）与生命周期阶段。
 
     参数:
-        hs_code: 4/6 位 HS 编码，如 "850760"。
+        hs_code: 4/6 位 HS 编码，如 "850760"（也可写 "8507.60"，空格和点会被去掉）。
         country: 目标国 ISO 3166-1 alpha-2 代码，如 "JP"、"US"、"VN"。
 
     返回示例:
@@ -345,24 +404,35 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
          "进口季度数据": [7223006.03, ...], "进口季度标签": ["2024Q1", ...],
          "中国出口季度数据": [...], "CAGR": -0.12,
          "lifecycle_stage": "declining", "data_source": "cache",
+         "used_hs_code": "854330",
          "degraded": false, "说明": "数据来自平台已入库的贸易数据（0 次 API 调用，不消耗拉取额度）"}
 
     说明:
         - 贸易数据按时期长期入库：所需时期都已入库时直接读库（data_source="cache"，
           0 次 API 调用、不消耗拉取额度）；只拉取尚未入库的时期，以及超过 7 天未核对
           的最近两个时期（data_source="comtrade"，消耗该 API Key 1 次拉取额度）。
+        - hs_code 去掉空格和点后必须是 4 到 10 位数字，country 必须是已支持的 ISO alpha-2
+          代码；不合法时返回 degraded=true 与原因，不消耗拉取额度。
+        - 候选年份内的各时期都已核对过（包括核对后确无数据的时期，核对结果 7 天内有效）
+          时不拉取：返回 degraded=true、说明"候选年份内无该产品数据"，不消耗拉取额度。
         - 拉取额度用完时：已有入库数据则返回并标明 incomplete=true（数据未重新核对）；
           没有数据则返回 degraded=true、说明与联系方式。
+        - 拉取中有请求失败时（已扣除的拉取额度不退还）：已有数据则返回并标明
+          incomplete=true 与 request_failures（失败请求的个数）；没有数据则返回
+          degraded=true 并说明是请求失败。稍后重试只补拉缺失的时期，并再消耗 1 次拉取额度。
+        - 库内没有 6 位编码的数据、改用 4 位（或 2 位）编码的数据时，used_hs_code 给出
+          实际使用的编码，并在"说明"中注明。
         - CAGR 为进口季度序列的年化增长率（近4季和 vs 上4季和，YoY 口径），
           有效季度不足 8 期时为 null。
         - lifecycle_stage: growing（需求扩张）/ stable / declining / unknown。
         - 未配置 COMTRADE_API_KEY、触发每日配额软限（450 次）、响应超过等待上限时
           返回 degraded=true 与中文说明，不抛异常；拉取在后台继续，稍后重试即可读库。
     """
-    hs = (hs_code or "").strip()
+    hs = _clean_hs_code(hs_code)
     cc = (country or "").strip().upper()
-    if not hs or not cc:
-        return _curves_unavailable(hs, cc, "hs_code 与 country 均不能为空")
+    error = _input_error(hs, cc)
+    if error:
+        return _curves_unavailable(hs, cc, error)
 
     years = ComtradeFetcher._monthly_year_candidates()
 
@@ -375,12 +445,19 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
         return _curves_payload(
             hs, cc, result, "cache", False,
             ("数据来自平台已入库的贸易数据" if in_store else "数据来自平台本地贸易基线")
-            + "（0 次 API 调用，不消耗拉取额度）")
+            + "（0 次 API 调用，不消耗拉取额度）",
+            _stored_used_hs_code(hs, cc, years))
 
     # 路径 B：有时期尚未入库（或近期数据需要核对）→ 需要向 UN Comtrade 拉取
     if trade_store.has_no_data(hs, cc, "curves"):
         return _curves_unavailable(
             hs, cc, "UN Comtrade 候选年份内无该产品数据（24 小时内不重复查询，之后可再试）")
+    if not trade_store.curves_needs_fetch(hs, cc, years):
+        # 各时期都已核对过（核对后确无数据的时期在库内保留 7 天）：没有任何时期需要拉取，
+        # 不扣额度、不发请求
+        return _curves_unavailable(
+            hs, cc, "UN Comtrade 候选年份内无该产品数据（库内各时期已核对，核对结果 7 天内有效；"
+                    "此次不消耗拉取额度）")
     fetcher = get_fetcher()
     if not fetcher.api_key:
         return _curves_unavailable(
@@ -395,7 +472,8 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
         if has_data:
             payload = _curves_payload(
                 hs, cc, result, "cache", True,
-                "库内数据已超过 7 天未核对，本次未能重新拉取：" + fetch_quota["message"])
+                "库内数据已超过 7 天未核对，本次未能重新拉取：" + fetch_quota["message"],
+                _stored_used_hs_code(hs, cc, years))
             payload["incomplete"] = True
             payload["fetch_quota"] = fetch_quota
             return payload
@@ -404,26 +482,39 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
         return payload
 
     try:
-        done, _ = _fetch_within_budget(
+        done, batch = _fetch_within_budget(
             lambda: fetcher.fetch_lifecycle_batch(hs, [cc]), ("curves", hs, cc))
     except QuotaExhausted:
         payload = _curves_unavailable(
             hs, cc, "Comtrade 每日配额已耗尽，本次拉取已降级跳过，不抛出异常")
         payload["fetch_quota"] = fetch_quota
         return payload
+    # 拉取已在等待上限内完成时，返回值里带有失败请求的个数；仍在后台拉取时未知，按 0 处理
+    failures = ((batch or {}).get("_stats") or {}).get("request_failures", 0)
 
     export_compute._loaded.pop("market_profiles", None)   # 叠加层需重新读库
     result = analyze_lifecycle_trend(cc, hs)
     if result.get("quarterly_data"):
         payload = _curves_payload(
             hs, cc, result, "comtrade", False,
-            "本次向 UN Comtrade 拉取了尚未入库的数据（消耗 1 次拉取额度，数据已长期入库）")
+            "本次向 UN Comtrade 拉取了尚未入库的数据（消耗 1 次拉取额度，数据已长期入库）",
+            _stored_used_hs_code(hs, cc, years))
+        if failures:
+            payload["incomplete"] = True
+            payload["request_failures"] = failures
+            payload["说明"] += "；" + _request_failure_note(failures)
         if not done:
             # 等待上限内已拿到自华进口与中国出口序列，但全球进口、年度总额仍在后台拉取
             payload["incomplete"] = True
             payload["说明"] += "；全球进口与年度总额仍在后台拉取，稍后重试即可读全（不再消耗拉取额度）"
     elif not done:
         payload = _curves_unavailable(hs, cc, _slow_note())
+    elif failures:
+        # 没有取到可用数据且有请求失败：是请求失败，不是该产品无数据（库内不记"无数据"标记）
+        payload = _curves_unavailable(
+            hs, cc, f"本次向 UN Comtrade 的拉取有 {failures} 个请求失败，未能取得可用的贸易数据；"
+                    "失败的时期尚未入库，稍后重试会再消耗 1 次拉取额度（本次已扣除的拉取额度不退还）")
+        payload["request_failures"] = failures
     else:
         payload = _curves_unavailable(
             hs, cc, "UN Comtrade 候选年份内无该产品数据")
@@ -443,6 +534,8 @@ def _bilateral_payload(hs: str, cc: str, value: float, year: str,
         "年度": year,
         "数据口径": "目标国报告自华进口（mirror：reporter=目标国, partner=156, flow=M）",
         "data_source": source,
+        # 年度数据只按请求的编码查询和入库，不做编码回退，实际使用的编码即请求的编码
+        "used_hs_code": hs,
         "degraded": degraded,
         "说明": note,
     }
@@ -452,29 +545,35 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
     """双边贸易额：目标国自华年度进口额（镜像数据，比中国自报出口更完整可靠）。
 
     参数:
-        hs_code: 4/6 位 HS 编码，如 "850760"。
+        hs_code: 4/6 位 HS 编码，如 "850760"（也可写 "8507.60"，空格和点会被去掉）。
         country: 目标国 ISO 3166-1 alpha-2 代码，如 "VN"、"US"。
 
     返回示例:
         {"hs_code": "850760", "国家代码": "VN",
          "目标国自华进口额_usd": 23980184.0, "年度": "2023",
          "数据口径": "目标国报告自华进口（mirror...）",
-         "data_source": "cache", "degraded": false, "说明": "..."}
+         "data_source": "cache", "used_hs_code": "850760", "degraded": false, "说明": "..."}
 
     说明:
         - 年度数据自动按年份候选链回退（默认去年起向前 4 年），避开
           UN Comtrade 年度数据 12-18 个月的发布滞后。
         - 结果按年份长期入库：已入库时直接读库（data_source="cache"，不消耗拉取额度）；
           需要拉取缺失年份时消耗该 API Key 1 次拉取额度（data_source="comtrade"）。
+        - hs_code 去掉空格和点后必须是 4 到 10 位数字，country 必须是已支持的 ISO alpha-2
+          代码；不合法时返回 degraded=true 与原因，不消耗拉取额度。
+        - 候选年份都已核对过（包括核对后确无数据的年份，核对结果 7 天内有效）时不拉取：
+          返回 degraded=true、说明"候选链内无该产品数据"，不消耗拉取额度。
+        - 拉取中有请求失败时（已扣除的拉取额度不退还）：已有数据则返回并标明
+          incomplete=true 与 request_failures（失败请求的个数）；没有数据则返回
+          degraded=true 并说明是请求失败。稍后重试只补拉缺失的年份，并再消耗 1 次拉取额度。
         - 拉取额度用完、未配置 COMTRADE_API_KEY、触发配额软限（450 次/日）或候选年份链
           内无数据时返回 degraded=true 与中文说明，不抛异常。
     """
-    hs = (hs_code or "").strip()
+    hs = _clean_hs_code(hs_code)
     cc = (country or "").strip().upper()
-    if cc not in ALPHA2_TO_NUMERIC:
-        return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
-            f"未知国家代码 {cc}，请使用 ISO alpha-2 代码（如 US/VN/JP）")
+    error = _input_error(hs, cc)
+    if error:
+        return _bilateral_payload(hs, cc, 0, "", "unavailable", True, error)
 
     years = ComtradeFetcher._annual_year_candidates()
     value, year = trade_store.annual_best(trade_store.KIND_BILATERAL, hs, cc, years)
@@ -487,6 +586,13 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
         return _bilateral_payload(
             hs, cc, 0, "", "unavailable", True,
             "UN Comtrade 年度候选链（近 4 年）内无该产品数据（24 小时内不重复查询，之后可再试）")
+    if not trade_store.bilateral_needs_fetch(hs, cc, years):
+        # 候选年份都已核对过（核对后确无数据的年份在库内保留 7 天）：没有年份需要拉取，
+        # 不扣额度、不发请求
+        return _bilateral_payload(
+            hs, cc, 0, "", "unavailable", True,
+            "UN Comtrade 年度候选链（近 4 年）内无该产品数据（库内各年份已核对，核对结果 7 天内有效；"
+            "此次不消耗拉取额度）")
     fetcher = get_fetcher()
     if not fetcher.api_key:
         return _bilateral_payload(
@@ -505,19 +611,39 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
         payload["fetch_quota"] = fetch_quota
         return payload
 
-    done, result = _fetch_within_budget(
-        lambda: fetcher.fetch_bilateral_from_china(hs, [cc]), ("bilateral", hs, cc))
+    try:
+        done, result = _fetch_within_budget(
+            lambda: fetcher.fetch_bilateral_from_china(hs, [cc]), ("bilateral", hs, cc))
+    except QuotaExhausted:
+        payload = _bilateral_payload(
+            hs, cc, 0, "", "unavailable", True,
+            "Comtrade 每日配额已耗尽，本次拉取已降级跳过，不抛出异常")
+        payload["fetch_quota"] = fetch_quota
+        return payload
     if not done:
         return _bilateral_payload(
             hs, cc, 0, "", "unavailable", True,
             f"UN Comtrade 响应缓慢，本次已等待 {get_fetch_budget():.0f} 秒，请稍后重试")
     entry = result.get(cc, {}) or {}
+    failures = entry.get("request_failures", 0)
     if entry.get("data_source") == "UNComtrade_API":
         payload = _bilateral_payload(
             hs, cc, entry.get("import_value_usd", 0),
             entry.get("year", ""), "comtrade", False,
             "镜像口径：目标国报告自华年度进口总额（本次向 UN Comtrade 拉取，消耗 1 次拉取额度，数据已长期入库）")
+        if failures:
+            payload["incomplete"] = True
+            payload["request_failures"] = failures
+            payload["说明"] += "；" + _request_failure_note(failures)
         payload["fetch_quota"] = fetch_quota
+        return payload
+    if failures:
+        # 没有取到数据且有请求失败：是请求失败，不是该产品无数据（库内不记"无数据"标记）
+        payload = _bilateral_payload(
+            hs, cc, 0, "", "unavailable", True,
+            f"本次向 UN Comtrade 的拉取有 {failures} 个请求失败，未能取得目标国自华年度进口额；"
+            "失败的年份尚未入库，稍后重试会再消耗 1 次拉取额度（本次已扣除的拉取额度不退还）")
+        payload["request_failures"] = failures
         return payload
     err = entry.get("error", "")
     note = "UN Comtrade 年度候选链（近 4 年）内无该产品数据"
@@ -729,15 +855,29 @@ def bt_cbam(hs_code: str, country: str, weight_tons: float | None = None,
 #  8. 出口市场报告
 # ═══════════════════════════════════════════
 
+def _fallback_cluster_ranking(hs: str, industry: dict) -> list:
+    """园区排名字典缺失时的回退：行业主要集聚城市（前 5 个）。
+
+    match_industrial_parks 的条目用 cluster_city / cluster_province 命名；这里统一成完整排名的
+    字段名（city / province），报告的产业集群表按 city 取城市名。
+    """
+    return [{
+        "rank": rank,
+        "city": p.get("cluster_city", ""),
+        "province": p.get("cluster_province", ""),
+        "park_count": p.get("park_count", 0),
+    } for rank, p in enumerate(match_industrial_parks(hs, industry), 1)]
+
+
 def _cluster_ranking(hs: str, top_n: int | None) -> tuple[list, str]:
     """按 HS 编码取所属行业的城市园区排名；字典缺失时回退为前 5 个城市。"""
     industry = classify_industry(match_hs_code(hs))
     name = industry.get("primary_industry", "未知")
     if name == "未知" or cluster_counts.load_cluster_counts() is None:
-        return match_industrial_parks(hs, industry), name
+        return _fallback_cluster_ranking(hs, industry), name
     ranking = cluster_counts.rank_cities(name, top_n)
     if ranking is None:
-        return match_industrial_parks(hs, industry), name
+        return _fallback_cluster_ranking(hs, industry), name
     return [{
         "rank": c.get("rank"), "city": c.get("city", ""), "province": c.get("province", ""),
         "park_count": c.get("park_count", 0), "lon": c.get("lon"), "lat": c.get("lat"),
@@ -908,10 +1048,26 @@ _BT_TOOLS = (
 )
 
 
+def _run_in_thread(fn):
+    """把同步工具函数包装成"在工作线程里执行"的异步函数。
+
+    MCP SDK 对同步工具函数不做线程调度，直接在事件循环里调用：工具等待 UN Comtrade
+    或读写数据库期间，服务的其他请求只能排队。包装后等待发生在工作线程，事件循环
+    保持响应。functools.wraps 保留函数名、文档、签名与类型注解，FastMCP 据此生成的
+    工具定义与包装前完全一致。anyio 的工作线程会复制当前上下文，工具在线程里仍能读到
+    中间件设置的 API Key（计量归因）。
+    """
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        return await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+    return wrapper
+
+
 def register_all_tools(mcp_instance) -> list:
     """把 9 个 bt_ 工具注册到 FastMCP 实例，返回注册后的工具列表。
 
-    包装链（外→内）: limit_tool → instrument_tool → 原函数
+    包装链（外→内）: _run_in_thread → limit_tool → instrument_tool → 原函数
+      - _run_in_thread: 工作线程调度，同步工具不再占用事件循环（见该函数说明）；
       - limit_tool: 每 API Key 每日免费额度拦截（metering/limits.py），
         超限返回降级 dict 并补记 ok=0 调用；BIZDIG_DAILY_LIMIT_PER_KEY<=0
         时只透传不拦截；
@@ -927,5 +1083,5 @@ def register_all_tools(mcp_instance) -> list:
         limits.apply_quota_doc(fn)
         registered.append(
             mcp_instance.tool()(
-                limits.limit_tool(instrument_tool(fn), fn.__name__)))
+                _run_in_thread(limits.limit_tool(instrument_tool(fn), fn.__name__))))
     return registered

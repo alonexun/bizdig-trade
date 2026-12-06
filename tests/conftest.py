@@ -25,7 +25,6 @@ DATA_DEPENDENT_MODULES = {
 _ORIG_SESSION_REQUEST = requests.Session.request
 _REAL_MAX_CALLS = 20          # 单次测试运行允许的真实接口调用上限
 _REAL_MIN_REMAINING = 50      # 当日剩余额度低于此值时不运行真实接口冒烟测试
-_COMTRADE_HOST = "comtradeapi.un.org"
 
 
 def pytest_collection_modifyitems(config, items):

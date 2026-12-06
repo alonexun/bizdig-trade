@@ -11,7 +11,7 @@ LLM、不联网搜索；除碳价接口外不发任何网络请求，任何异�
 fetch_price=False 时不发任何网络请求，只用缓存价格；没有缓存则 碳价=None（不抛异常）。
 
 编码匹配规则
-  1. 编码只保留数字、去掉空格和点；不足 4 位视为无法匹配；超过 8 位只取前 8 位。
+  1. 编码只保留数字、去掉空格和点（全角数字按半角处理）；不足 4 位视为无法匹配；超过 8 位只取前 8 位。
   2. 在 goods 中找“是输入编码前缀的最长 CN 编码”：先试 8 位，再试 6 位、4 位。
   3. 输入编码以 excluded_cn_code_prefixes 中任一前缀开头 → 属于附件一排除项，不覆盖。
 
@@ -26,7 +26,9 @@ fetch_price=False 时不发任何网络请求，只用缓存价格；没有缓�
           每吨扣减量 SEFA = CBAM 调整系数（按年份）× 跨行业修正系数 × 该商品的基准值，
           计费排放强度 = max(0, 排放强度 − SEFA)，每吨成本 = 计费排放强度 × P；
           按默认值申报时基准值取 B 列，按实际排放值申报时取 A 列；同一编码有多条工艺路线时
-          下限按最大基准值、上限按最小基准值。调整前的成本保留在“免费配额调整”块的“调整前每吨成本区间_eur”。
+          下限按最大基准值、上限按最小基准值；输入编码不是基准值表的键时，取上级前缀下全部编码的
+          基准值（不足 8 位用自身，8 位及以上用前 6 位），前 6 位下也没有时不扣减。
+          调整前的成本保留在“免费配额调整”块的“调整前每吨成本区间_eur”。
   总成本 = 每吨成本 × 重量_吨。以上仍未扣除已在第三国支付的碳价（第 9 条），实际应清缴数量以进口商申报为准。
 
 风险等级（按排放强度上界分档，tCO2e / 吨产品；阈值取 rules.risk_thresholds_tco2_per_t）
@@ -63,12 +65,16 @@ NO_PRICE_NOTE = {
 
 # ── 输入规范化 ──
 
+# 全角数字（０–９）按半角数字处理
+_FULLWIDTH_DIGITS = {ord("０") + i: str(i) for i in range(10)}
+
+
 def _normalize_code(raw) -> str:
     if raw is None:
         return ""
     if isinstance(raw, float) and raw.is_integer():
         raw = int(raw)
-    return "".join(ch for ch in str(raw).strip() if ch.isdigit())
+    return "".join(ch for ch in str(raw).strip().translate(_FULLWIDTH_DIGITS) if ch.isdigit())
 
 
 def _number(value, *, allow_zero: bool = False) -> float | None:
@@ -257,16 +263,17 @@ def _cost(lo: float, hi: float, price: float | None) -> list[float] | None:
 
 
 def _benchmark_values(benchmarks: dict, code: str, column: str) -> list[float] | None:
-    """取匹配编码的基准值列表：先按 8/6/4 位精确匹配，否则取该前缀下全部 8 位编码的基准值。"""
+    """取匹配编码的基准值列表：先按 8/6/4 位精确匹配，否则取上级前缀下全部编码的基准值。"""
     entries = None
     for n in (8, 6, 4):
         if len(code) >= n and code[:n] in benchmarks:
             entries = [benchmarks[code[:n]]]
             break
     if entries is None:
-        # 匹配到 4/6 位编码而基准值表按 8 位编码给出：取该前缀下全部编码的基准值
-        entries = ([e for key, e in benchmarks.items() if key.startswith(code)]
-                   if len(code) < 8 else [])
+        # 基准值表按 8 位编码给出，输入编码不是表中的键时取上级前缀下全部编码的基准值：
+        # 不足 8 位的编码以其自身为前缀；8 位及更长的编码（10 位先取前 8 位）不在表中，退到前 6 位
+        prefix = code if len(code) < 8 else code[:6]
+        entries = [e for key, e in benchmarks.items() if key.startswith(prefix)]
     out = [v.get("value") for e in entries for v in (e.get(column) or [])
            if isinstance(v.get("value"), (int, float)) and v.get("value") > 0]
     return out or None
@@ -412,6 +419,7 @@ def assess_cbam(hs_code: str, country: str, weight_tons: float | None = None,
         dv = None
     per_ton = None
     intensity_hi = None
+    fa_deducted = False  # 每吨成本是否实际扣除了免费配额调整（扣减量为 0 时不算）
     policy_year = str(data.get("policy_version") or "")[:4]
     if actual is not None:
         result["排放值来源"] = "实际值"
@@ -473,12 +481,18 @@ def assess_cbam(hs_code: str, country: str, weight_tons: float | None = None,
                 net = _cost(net_lo, net_hi, p)
                 fa_block["调整前每吨成本区间_eur"] = per_ton
                 fa_block["计费排放强度区间_tCO2每吨"] = [round(net_lo, 4), round(net_hi, 4)]
-                fa_block["note"] = (
-                    f"每吨成本已扣除欧盟免费配额调整：按 {fa_block['年份']} 年 CBAM 调整系数 "
-                    f"{fa_block['cbam调整系数']:.1%} × 跨行业修正系数 {fa_block['跨行业修正系数']:g} × "
-                    f"基准值 {fa_block['基准值区间_tCO2每吨'][0]}–{fa_block['基准值区间_tCO2每吨'][1]} tCO2e/吨，"
-                    f"每吨扣减 {deduction_lo}–{deduction_hi} tCO2e"
-                    + ("（下限按最大基准值、上限按最小基准值）" if deduction_lo != deduction_hi else ""))
+                terms = (f"按 {fa_block['年份']} 年 CBAM 调整系数 {fa_block['cbam调整系数']:.1%} × "
+                         f"跨行业修正系数 {fa_block['跨行业修正系数']:g} × "
+                         f"基准值 {fa_block['基准值区间_tCO2每吨'][0]}–{fa_block['基准值区间_tCO2每吨'][1]} tCO2e/吨")
+                if deduction_hi > 0:
+                    fa_deducted = True
+                    fa_block["note"] = (f"每吨成本已扣除欧盟免费配额调整：{terms}，"
+                                        f"每吨扣减 {deduction_lo}–{deduction_hi} tCO2e"
+                                        + ("（下限按最大基准值、上限按最小基准值）" if deduction_lo != deduction_hi else ""))
+                else:
+                    # 扣减量为 0（该年度 CBAM 调整系数为 0）：如实说明不再扣减，不能写“已扣除”
+                    fa_block["note"] = (f"按 {fa_block['年份']} 年规则，欧盟免费配额调整已不再扣减（{terms}，"
+                                        "每吨扣减量为 0），每吨成本未扣除免费配额调整")
                 result["免费配额调整"] = fa_block
                 if net:
                     per_ton = net
@@ -500,7 +514,7 @@ def assess_cbam(hs_code: str, country: str, weight_tons: float | None = None,
         total = None if per_ton is None else [round(per_ton[0] * weight, 2), round(per_ton[1] * weight, 2)]
         if total:
             basis = "按实际排放强度计算" if actual is not None else "按默认排放值估算"
-            if "免费配额调整" in result:
+            if fa_deducted:
                 basis += "，已扣除欧盟免费配额调整"
             span = f"{total[0]}–{total[1]} 欧元" if total[0] != total[1] else f"{total[0]} 欧元"
             total_note = f"{basis}：重量 {weight:g} 吨 × 每吨成本，总成本约 {span}"

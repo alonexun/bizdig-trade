@@ -21,33 +21,70 @@
   13. build_geojson         - GeoJSON 标记生成
 """
 
+import contextvars
 import json
 import os
 import re
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
 # ── 字典加载器 ──
-_loaded = {}
-
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data" / "export"
+
+_overlay_lock = threading.Lock()   # market_profiles 叠加层的失效与重建互斥
+# 当前线程是否刚使叠加层失效（拉取完成后清缓存、随后重新读库）
+_invalidated_ctx: contextvars.ContextVar = contextvars.ContextVar(
+    "market_profiles_invalidated", default=False)
+# 最近一次构建完成的市场画像：重建期间继续供其他线程读取，避免读到未叠加的字典
+_last_profiles: dict | None = None
+_MISSING = object()
+
+
+class _DictCache(dict):
+    """已加载数据字典的缓存。
+
+    取出 market_profiles（server/tools_register.py 在拉取完成后这样做，使叠加层失效）
+    时与重建互斥：有重建在进行就等它完成再移除，保证随后的重建读到的一定是本次
+    失效之前已入库的数据，不会把这次失效丢给一次已经开始的重建。
+    """
+
+    def pop(self, key, *default):
+        if key != "market_profiles":
+            return super().pop(key, *default)
+        with _overlay_lock:
+            removed = super().pop(key, *default)
+        _invalidated_ctx.set(True)
+        return removed
+
+
+_loaded = _DictCache()
 
 
 def _overlay_trade_cache(profiles: dict) -> dict:
     """把贸易数据库（data/trade_cache.sqlite）里已入库的贸易曲线叠加到市场画像上，
-    使拉取过的 (HS, 国家) 直接命中本地数据、不再调用接口。"""
+    使拉取过的 (HS, 国家) 直接命中本地数据、不再调用接口。
+
+    所需时期用固定次数的查询一次读出，再在内存中逐条组装；查询次数不随库内
+    "编码×国家"组合的数量增长。
+    """
     try:
         from tools import comtrade_client, trade_store
         years = comtrade_client.ComtradeFetcher._monthly_year_candidates()
+        rows = trade_store.read_overlay_rows()
+
+        def get_row(kind, hs, country, period):
+            return rows.get((kind, hs, country, period))
+
         china = profiles.setdefault("_china_export", {})
         for hs_code in trade_store.stored_china_exports():
-            entry = trade_store.build_china_export(hs_code, years)
+            entry = trade_store.build_china_export(hs_code, years, get_row=get_row)
             if entry:
                 china[hs_code] = entry
         for hs_code, cc in trade_store.stored_pairs():
-            entry = trade_store.build_entry(hs_code, cc, years)
+            entry = trade_store.build_entry(hs_code, cc, years, get_row=get_row)
             if entry:
                 profile = profiles.setdefault(cc, {})
                 trend = profile.get("import_trend")
@@ -58,17 +95,51 @@ def _overlay_trade_cache(profiles: dict) -> dict:
     return profiles
 
 
+def _read_dict(name: str) -> dict:
+    """读取 data/export/{name}.json；文件不存在时返回空字典。"""
+    path = DATA_DIR / f"{name}.json"
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _load_market_profiles() -> dict:
+    """读取市场画像（静态基线 + 已入库贸易数据的叠加层）。
+
+    叠加层缺失时整体重建，构建完成后一次性写入 _loaded，其他线程不会读到叠加到
+    一半的字典：重建期间其他线程读到的仍是重建前的完整版本；刚使缓存失效的线程
+    （拉取完成后重新读库）则等到重建完成，确保读到失效之前已入库的数据。
+    """
+    global _last_profiles
+    while True:
+        data = _loaded.get("market_profiles", _MISSING)
+        if data is not _MISSING:
+            _invalidated_ctx.set(False)
+            return data
+        if _overlay_lock.acquire(blocking=False):
+            try:
+                if _loaded.get("market_profiles", _MISSING) is _MISSING:   # 等锁期间可能已被其他线程重建
+                    _loaded["market_profiles"] = _overlay_trade_cache(_read_dict("market_profiles"))
+                _last_profiles = _loaded["market_profiles"]
+            finally:
+                _overlay_lock.release()
+            _invalidated_ctx.set(False)
+            return _last_profiles
+        # 另一线程正在重建：普通读取直接用重建前的完整版本，不必等待
+        if not _invalidated_ctx.get() and _last_profiles is not None:
+            return _last_profiles
+        # 本线程刚使缓存失效，或进程内还没有任何完整版本（首次加载）：等重建完成
+        with _overlay_lock:
+            pass
+
+
 def _load_dict(name: str) -> dict:
+    if name == "market_profiles":
+        return _load_market_profiles()
     if name in _loaded:
         return _loaded[name]
-    path = DATA_DIR / f"{name}.json"
-    if path.exists():
-        with open(path, "r", encoding="utf-8") as f:
-            _loaded[name] = json.load(f)
-    else:
-        _loaded[name] = {}
-    if name == "market_profiles":
-        _loaded[name] = _overlay_trade_cache(_loaded[name])
+    _loaded[name] = _read_dict(name)
     return _loaded[name]
 
 
@@ -83,8 +154,21 @@ def normalize_keyword(keyword: str) -> str:
     return ' '.join(kw.split())
 
 
+_MAX_KEYWORD_LEN = 30   # 参与匹配的关键词长度上限：更长的关键词只取前 30 个字符
+
+
 def match_hs_code(keyword: str) -> list[dict]:
-    """2. HS 编码匹配：关键词 → HS6 子目列表。"""
+    """2. HS 编码匹配：关键词 → HS6 子目列表。
+
+    规范化后为空的关键词（如只有标点）视为无效，返回空列表；超过 30 个字符的关键词只取前
+    30 个字符参与匹配（显式输入的 HS 编码仍按完整输入识别）。
+    """
+    kw_norm = normalize_keyword(keyword)
+    if not kw_norm:
+        return []  # 规范化后为空：关键词无效（空串是所有税则品名的子串，不能据此匹配）
+    explicit_codes = re.findall(r'\d{4,}', keyword)
+    if len(kw_norm) > _MAX_KEYWORD_LEN:
+        keyword = kw_norm[:_MAX_KEYWORD_LEN]
     hs_dict = _load_dict("hs_code_dict")
     results = []
     kw_lower = keyword.lower()
@@ -95,7 +179,7 @@ def match_hs_code(keyword: str) -> list[dict]:
     # 4 位显式输入（heading 级）：直接用 4 位编码作为首选匹配拉数据
     # Comtrade 接受 4 位 cmdCode，返回该 heading 下所有 6 位子目聚合
     hs4_explicit: list[tuple[str, dict]] = []
-    for num_str in re.findall(r'\d{4,}', keyword):
+    for num_str in explicit_codes:
         if len(num_str) == 6 and num_str in hs_dict:
             hs_numeric_hits.add(num_str)
         elif len(num_str) > 6:
@@ -223,7 +307,7 @@ def match_hs_code(keyword: str) -> list[dict]:
             })
 
     # ── 中国税则中文品名匹配（俗称不在 HS 英文条文里时，靠税则品名命中）──
-    if not re.search(r"\d{4,}", keyword):
+    if not explicit_codes:
         tariff_results = match_tariff(keyword)
         best_tariff = max((r["score"] for r in tariff_results), default=0)
         # 税则品名是官方名称，语义通道（词表映射的英文子串）只在得分更高时才保留
@@ -247,16 +331,20 @@ def _tariff_name_score(keyword: str, name: str) -> int:
     "氢能"对品名"氢"得 14）> 关键词各字按顺序出现在品名中 10（"锂电池"对
     "锂离子蓄电池"）> 不匹配 0。
     """
+    if not keyword:
+        return 0  # 空关键词是任何品名的子串，不能据此计分
     if keyword == name:
         return 18
     if keyword in name:
         return 15
     if name in keyword and (len(name) >= 2 or (len(name) == 1 and len(keyword) <= 2 and name != "其他")):
         return 10 + round(8 * len(name) / len(keyword))
-    # 关键词与品名的最长公共子串需覆盖关键词的 75% 以上
+    # 关键词与品名的最长公共子串需覆盖关键词的 75% 以上：短于该下限（向上取整，至少 2 个字）的
+    # 子串不影响计分，只检查达到下限的子串（逐个枚举全部子串的耗时随关键词长度平方增长）
     common = 0
-    for i in range(len(keyword)):
-        for j in range(len(keyword), i + common, -1):
+    min_len = max(2, -(-3 * len(keyword) // 4))
+    for i in range(len(keyword) - min_len + 1):
+        for j in range(len(keyword), i + max(common, min_len - 1), -1):
             if keyword[i:j] in name:
                 common = j - i
                 break
@@ -311,6 +399,17 @@ def match_tariff(keyword: str) -> list[dict]:
     for r in results:
         r.pop("_rank")
     return results[:20]
+
+
+def keyword_match_note(keyword: str) -> str:
+    """关键词的边界提示，无需提示时为空串：规范化后为空（如只有标点）→ 关键词无效；
+    超过 30 个字符 → 关键词过长，已按前 30 个字符匹配。"""
+    kw = normalize_keyword(keyword)
+    if not kw:
+        return "关键词无效：规范化后为空（只含标点或空白），未进行匹配"
+    if len(kw) > _MAX_KEYWORD_LEN:
+        return f"关键词过长，已按前 {_MAX_KEYWORD_LEN} 个字符匹配"
+    return ""
 
 
 def tariff_hs6_name(hs_code: str) -> str:

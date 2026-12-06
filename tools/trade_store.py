@@ -17,6 +17,9 @@ UN Comtrade 拉取到的贸易数据按"时期"（年度）存入 ``data/trade_c
     - 更早的时期视为历史事实，永久保存；
     - 候选年份内查不到数据的"编码+国家"组合记录 NO_DATA_HOURS 小时，期间不重复查询。
 
+批量读取（read_overlay_rows）供 market_profiles 叠加层重建使用：一次查询读出
+所需的全部时期，组装函数通过 get_row 参数改从内存取数，结果与逐个查库完全相同。
+
 线程安全策略与 metering.store 相同：每次操作新建连接、用完即关。
 """
 
@@ -24,6 +27,7 @@ import json
 import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -145,6 +149,19 @@ def hs_chain(hs_code: str) -> list[str]:
 
 # ── 时期读写 ──
 
+# 时期读取函数的签名：(kind, hs, country, period) → {"payload", "checked_at"} 或 None
+_RowGetter = Callable[[str, str, str, str], dict | None]
+
+
+def _row(payload: str, checked_at: str) -> dict:
+    """数据库里的一行 → {"payload": dict, "checked_at": str}；payload 无法解析时为空字典。"""
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        parsed = {}
+    return {"payload": parsed, "checked_at": checked_at}
+
+
 def get_period(kind: str, hs: str, country: str, period: str) -> dict | None:
     """读取一个时期：{"payload": dict, "checked_at": str}；未入库返回 None。"""
     rows = _query(
@@ -152,13 +169,7 @@ def get_period(kind: str, hs: str, country: str, period: str) -> dict | None:
         "WHERE kind=? AND hs=? AND country=? AND period=?",
         (kind, hs, country, period))
     row = rows[0] if rows else None
-    if row is None:
-        return None
-    try:
-        payload = json.loads(row[0])
-    except ValueError:
-        payload = {}
-    return {"payload": payload, "checked_at": row[1]}
+    return _row(row[0], row[1]) if row is not None else None
 
 
 def put_period(kind: str, hs: str, country: str, period: str, payload: dict,
@@ -190,14 +201,17 @@ def aggregate_monthly(monthly: dict[str, float]) -> tuple[list[float], list[str]
 
 
 def _walk_monthly(kind: str, hs: str, country: str, years: list[str],
-                  strict: bool) -> tuple[dict | None, list[tuple[str, str]], str]:
+                  strict: bool,
+                  get_row: _RowGetter | None = None) -> tuple[dict | None, list[tuple[str, str]], str]:
     """按 HS 回退链逐级检查库内月度数据。
 
     strict=True（拉取前规划）:
         返回 (None, 需要拉取的 [(hs, year)], 停留的编码)；
         若各级都已入库则返回 (月度数据, [], 实际使用的编码)。
     strict=False（读取）: 忽略核对时间，按回退链组装已有的月度数据。
+    get_row: 时期读取函数，缺省查库；批量读取后可传入内存取数函数。
     """
+    get_row = get_row or get_period
     recent = sorted(set(years), reverse=True)[:_RECENT_PERIODS]
     months: dict[str, float] = {}
     used = hs
@@ -206,7 +220,7 @@ def _walk_monthly(kind: str, hs: str, country: str, years: list[str],
         months = {}
         needed: list[tuple[str, str]] = []
         for year in years:
-            row = get_period(kind, code, country, year)
+            row = get_row(kind, code, country, year)
             if row is None:
                 needed.append((code, year))
                 continue
@@ -229,17 +243,20 @@ def monthly_plan(kind: str, hs: str, country: str, years: list[str]) -> tuple[di
     return months, needed
 
 
-def monthly_read(kind: str, hs: str, country: str, years: list[str]) -> tuple[dict, str]:
+def monthly_read(kind: str, hs: str, country: str, years: list[str],
+                 get_row: _RowGetter | None = None) -> tuple[dict, str]:
     """只读：按回退链组装库内月度数据，返回 (月度数据, 实际使用的编码)。"""
-    months, _, used = _walk_monthly(kind, hs, country, years, strict=False)
+    months, _, used = _walk_monthly(kind, hs, country, years, strict=False, get_row=get_row)
     return months or {}, used
 
 
 # ── 年度数据 ──
 
-def annual_value(kind: str, hs: str, country: str, year: str) -> tuple[bool, float]:
+def annual_value(kind: str, hs: str, country: str, year: str,
+                 get_row: _RowGetter | None = None) -> tuple[bool, float]:
     """读取某年的年度值：返回 (是否已入库, 数值)。"""
-    row = get_period(kind, hs, country, year)
+    get_row = get_row or get_period
+    row = get_row(kind, hs, country, year)
     if row is None:
         return False, 0.0
     return True, float(row["payload"].get("value") or 0)
@@ -256,10 +273,11 @@ def annual_needed(kind: str, hs: str, country: str, years: list[str]) -> list[st
     return out
 
 
-def annual_best(kind: str, hs: str, country: str, years: list[str]) -> tuple[float | None, str]:
+def annual_best(kind: str, hs: str, country: str, years: list[str],
+                get_row: _RowGetter | None = None) -> tuple[float | None, str]:
     """库内最新的有值年份：返回 (数值, 年份)；都没有则 (None, "")。"""
     for year in sorted(set(years), reverse=True):
-        hit, value = annual_value(kind, hs, country, year)
+        hit, value = annual_value(kind, hs, country, year, get_row)
         if hit and value > 0:
             return value, year
     return None, ""
@@ -292,31 +310,40 @@ def has_no_data(hs: str, country: str, tool: str) -> bool:
 
 # ── 序列组装（只读，供工具层与 market_profiles 叠加）──
 
-def latest_checked_at(kind: str, hs: str, country: str, years: list[str]) -> str:
+def latest_checked_at(kind: str, hs: str, country: str, years: list[str],
+                      get_row: _RowGetter | None = None) -> str:
+    """回退链各级、各年份里最近的核对时间；都没有入库返回空串。"""
+    get_row = get_row or get_period
     stamps = []
     for code in hs_chain(hs):
         for year in years:
-            row = get_period(kind, code, country, year)
+            row = get_row(kind, code, country, year)
             if row:
                 stamps.append(row["checked_at"])
     return max(stamps) if stamps else ""
 
 
-def _legacy_fresh(hs: str, cc: str) -> dict | None:
+def _legacy_fresh(hs: str, cc: str, get_row: _RowGetter | None = None) -> dict | None:
     """旧版 JSON 缓存迁移进来的整条序列；7 天内可直接使用。"""
+    get_row = get_row or get_period
     kind = KIND_LEGACY_CN_EXPORT if not cc else KIND_LEGACY_IMPORT
-    row = get_period(kind, hs, cc, "series")
+    row = get_row(kind, hs, cc, "series")
     if row is None or is_stale(row["checked_at"]):
         return None
     return row["payload"]
 
 
-def build_entry(hs: str, cc: str, years: list[str]) -> dict | None:
-    """组装目标国的 import_trend 单条数据（结构与旧缓存条目一致）；无数据返回 None。"""
-    legacy = _legacy_fresh(hs, cc)
+def build_entry(hs: str, cc: str, years: list[str],
+                get_row: _RowGetter | None = None) -> dict | None:
+    """组装目标国的 import_trend 单条数据（结构与旧缓存条目一致）；无数据返回 None。
+
+    get_row 缺省逐个时期查库；传入 read_overlay_rows 的内存取数函数时结果完全相同。
+    """
+    get_row = get_row or get_period
+    legacy = _legacy_fresh(hs, cc, get_row)
     if legacy and legacy.get("quarterly_data"):
         return legacy
-    months, used = monthly_read(KIND_CC_IMPORT, hs, cc, years)
+    months, used = monthly_read(KIND_CC_IMPORT, hs, cc, years, get_row)
     if len(months) < 4:
         return None
     quarterly, labels = aggregate_monthly(months)
@@ -325,33 +352,57 @@ def build_entry(hs: str, cc: str, years: list[str]) -> dict | None:
         "quarterly_labels": labels,
         "used_hs_code": used,
         "data_source": "UNComtrade_API",
-        "fetched_at": latest_checked_at(KIND_CC_IMPORT, hs, cc, years),
+        "fetched_at": latest_checked_at(KIND_CC_IMPORT, hs, cc, years, get_row),
     }
-    g_months, g_used = monthly_read(KIND_GLOBAL_IMPORT, hs, cc, years)
+    g_months, g_used = monthly_read(KIND_GLOBAL_IMPORT, hs, cc, years, get_row)
     if len(g_months) >= 4:
         g_q, g_l = aggregate_monthly(g_months)
         if g_q:
             entry["global_quarterly_data"] = g_q
             entry["global_quarterly_labels"] = g_l
-    value, year = annual_best(KIND_GLOBAL_ANNUAL, hs, cc, _annual_years())
+    value, year = annual_best(KIND_GLOBAL_ANNUAL, hs, cc, _annual_years(), get_row)
     if value:
         entry["annual_import_value"] = value
         entry["annual_import_year"] = year
     return entry
 
 
-def build_china_export(hs: str, years: list[str]) -> dict | None:
-    """组装中国对全球出口的季度序列；无数据返回 None。"""
-    legacy = _legacy_fresh(hs, "")
+def build_china_export(hs: str, years: list[str],
+                       get_row: _RowGetter | None = None) -> dict | None:
+    """组装中国对全球出口的季度序列；无数据返回 None。get_row 含义见 build_entry。"""
+    get_row = get_row or get_period
+    legacy = _legacy_fresh(hs, "", get_row)
     if legacy and legacy.get("quarterly_data"):
         return legacy
-    months, used = monthly_read(KIND_CN_EXPORT, hs, "", years)
+    months, used = monthly_read(KIND_CN_EXPORT, hs, "", years, get_row)
     if len(months) < 4:
         return None
     quarterly, labels = aggregate_monthly(months)
     return {"quarterly_data": quarterly, "quarterly_labels": labels,
             "used_hs_code": used, "data_source": "UNComtrade_API",
-            "fetched_at": latest_checked_at(KIND_CN_EXPORT, hs, "", years)}
+            "fetched_at": latest_checked_at(KIND_CN_EXPORT, hs, "", years, get_row)}
+
+
+# market_profiles 叠加层需要的全部数据类型（月度三组、全球年度、旧版整条序列）
+_OVERLAY_KINDS = (KIND_CN_EXPORT, KIND_CC_IMPORT, KIND_GLOBAL_IMPORT, KIND_GLOBAL_ANNUAL,
+                  KIND_LEGACY_IMPORT, KIND_LEGACY_CN_EXPORT)
+
+
+def read_overlay_rows() -> dict:
+    """一次查询读出叠加层需要的全部时期，返回
+    {(kind, hs, country, period): {"payload", "checked_at"}}（条目结构与 get_period 的返回一致）。
+
+    重建叠加层时先调用本函数，再把 ``rows.get((kind, hs, country, period))`` 形式的取数
+    函数作为 get_row 传给 build_entry / build_china_export：查询次数固定为 1 次，
+    不随库内组合数量增长。
+    """
+    rows: dict = {}
+    marks = ",".join("?" * len(_OVERLAY_KINDS))
+    for kind, hs, country, period, payload, checked_at in _query(
+            "SELECT kind, hs, country, period, payload, checked_at FROM trade_period "
+            f"WHERE kind IN ({marks})", _OVERLAY_KINDS):
+        rows[(str(kind), str(hs), str(country), str(period))] = _row(payload, checked_at)
+    return rows
 
 
 def _annual_years() -> list[str]:

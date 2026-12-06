@@ -231,7 +231,11 @@ def load_benchmarks(path: Path) -> dict[str, dict]:
         out: dict[str, dict] = {}
         current = ""
         for row in ws.iter_rows(min_row=2, max_col=6, values_only=True):
-            if not row or all(v is None for v in (row[2], row[4])):
+            if not row:
+                continue
+            # 行末的空单元格在只读模式下可能缺失：列数不足 6 的行按空值补齐
+            row = list(row) + [None] * 6
+            if all(v is None for v in (row[2], row[4])):
                 continue
             code = norm_code(row[0])
             if code:
@@ -443,6 +447,9 @@ def build_payload(sources_dir: Path, as_of: date, policy_version: str) -> dict:
         payload["free_allocation"] = free_allocation
         payload["benchmarks"] = load_benchmarks(sources_dir / bench_src["file"])
         print(f"[cbam] benchmarks={len(payload['benchmarks'])} 个 CN 编码")
+    elif free_allocation:
+        print("[cbam] 注意：免费配额调整未写入数据文件（基准值文件不存在）"
+              + (f"：{bench_src['file']}" if bench_src else ""))
     # content_hash 只覆盖数据内容，不含版本号和复核日期，供 --confirm-reviewed 判断“是否有变化”
     body = {k: v for k, v in payload.items() if k not in ("policy_version", "reviewed_at", "next_review")}
     payload["content_hash"] = hashlib.sha256(

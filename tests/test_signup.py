@@ -2,10 +2,10 @@
 ==============================
 覆盖:
   1. 默认关闭：页面无表单、POST 403、不签发
-  2. 开启后签发 bt_ Key（source=signup、记录联系方式），Key 可通过 X-API-Key 鉴权
+  2. 开启后签发 bt_ Key（source=signup、记录联系方式并剔除控制字符），Key 可通过 X-API-Key 鉴权
   3. 防刷：单 IP 日限 429、全局日上限 429
   4. IP 解析：X-Real-IP → X-Forwarded-For 首项 → 连接对端地址
-  5. 请求体校验：非法 JSON / 非对象 / contact 超长 / 请求体过大 → 400
+  5. 请求体校验：非法 JSON / 非对象 / contact 超长 / 请求体过大 / 嵌套过深 → 400
   6. 豁免范围：仅 /signup；/mcp 与 /signup/ 无 Key 仍 401
   7. 真实 HTTP 端到端：自助签发的 Key 经 /mcp 列出 6 个 bt_ 工具
 
@@ -68,6 +68,14 @@ def test_enabled_page_has_form_and_limit(client, monkeypatch):
     assert "__DAILY_LIMIT__" not in html and "__FORM__" not in html
 
 
+def test_signup_page_disables_button_while_submitting(client, monkeypatch):
+    """申请页脚本：点击提交后先禁用按钮再发请求（双击会签发两个 Key），请求结束后恢复。"""
+    monkeypatch.setenv("BIZDIG_SIGNUP_ENABLED", "1")
+    script = client.get("/signup").text.split("<script>", 1)[1]
+    assert "disabled = true" in script.split("fetch(", 1)[0]   # 发请求之前已禁用
+    assert "disabled = false" in script                        # 请求成功或失败后恢复
+
+
 # ── 2. 开启后签发 ──
 
 def test_signup_issues_key_with_default_quota(client, monkeypatch):
@@ -83,6 +91,20 @@ def test_signup_issues_key_with_default_quota(client, monkeypatch):
     assert meta["source"] == "signup" and meta["contact"] == "a@example.com"
     assert meta["daily_limit"] is None                 # 跟随全局默认
     assert store.count_signups_today() == 1
+
+
+def test_contact_control_chars_stripped(client, monkeypatch):
+    """联系方式里的控制字符（换行、回车、制表符等，Unicode 类别 Cc）入库前剔除。
+
+    联系方式会原样出现在运营统计报告里，带换行的内容可以在报告里伪造一行。
+    """
+    monkeypatch.setenv("BIZDIG_SIGNUP_ENABLED", "1")
+    contact = "a@example.com\n\r微信: wx\t123\x00\x7f\x9b"
+    r = client.post("/signup", json={"contact": contact})
+
+    assert r.status_code == 200
+    meta = store.get_key_meta(r.json()["api_key"])
+    assert meta["contact"] == "a@example.com微信: wx123"    # 普通空格保留
 
 
 def test_signed_up_key_passes_api_key_middleware(client, monkeypatch):
@@ -173,6 +195,18 @@ def test_invalid_request_body(client, monkeypatch):
                             headers={"Content-Type": "application/json"})
     for r in (long_contact, not_json, not_object, wrong_type, too_large):
         assert r.status_code == 400 and r.json()["error"] == "invalid_request"
+    assert _issued_keys() == []
+
+
+def test_deeply_nested_json_rejected(client, monkeypatch):
+    """请求体为 4000 个 "["（嵌套过深）→ 400 invalid_request，提示语与其他不合法请求体一致。"""
+    monkeypatch.setenv("BIZDIG_SIGNUP_ENABLED", "1")
+    headers = {"Content-Type": "application/json"}
+    deep = client.post("/signup", content=b"[" * 4000, headers=headers)
+    not_json = client.post("/signup", content=b"not json", headers=headers)
+
+    assert deep.status_code == 400 and deep.json()["error"] == "invalid_request"
+    assert deep.json()["message"] == not_json.json()["message"]
     assert _issued_keys() == []
 
 

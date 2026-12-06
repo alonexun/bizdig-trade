@@ -1,7 +1,7 @@
 ---
 name: customer-dev-geo-risk
 description: 客户开发与地缘风险方法论：客户类型画像、开发渠道与逐国风险检索清单
-version: 1.2.0
+version: 1.2.1
 author: alonexun
 ---
 

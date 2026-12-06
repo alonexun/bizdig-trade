@@ -248,6 +248,57 @@ def test_free_allocation_factor_follows_policy_year(tmp_path, monkeypatch):
     assert res["每吨成本区间_eur"] == [round(1.3 * 1.1 * PRICE, 2), round(1.39 * 1.1 * PRICE, 2)]
 
 
+# 仿照真实基准值表（键都是 8 位编码）：720851 下有 72085120、72085191，没有 72085100 这个键
+BENCH_NO_EXACT_KEY = {
+    "72085120": {"a": [{"value": 1.0, "route": ""}], "b": [{"value": 1.4, "route": ""}]},
+    "72085191": {"a": [{"value": 0.8, "route": ""}], "b": [{"value": 0.4, "route": ""}]},
+}
+
+
+@pytest.mark.parametrize("hs_code", ["72085100", "7208510010"])
+def test_free_allocation_falls_back_to_6_digit_prefix(tmp_path, monkeypatch, hs_code):
+    """8 位（及 10 位）编码不是基准值表的键：取前 6 位下全部编码的基准值，默认值和实际值两条路径都扣减。"""
+    _install_data(tmp_path, monkeypatch, _data(free_allocation=FA, benchmarks=BENCH_NO_EXACT_KEY))
+    _price_ok(monkeypatch)
+
+    res = cbam.assess_cbam(hs_code, "DE")  # 按默认值：取 B 列
+    fa = res["免费配额调整"]
+    assert fa["基准值区间_tCO2每吨"] == [0.4, 1.4]
+    assert fa["每吨扣减量区间_tCO2"] == [0.39, 1.365]
+    gross = 3.187 * 1.1
+    assert res["每吨成本区间_eur"] == [round((gross - 1.365) * PRICE, 2), round((gross - 0.39) * PRICE, 2)]
+
+    res = cbam.assess_cbam(hs_code, "DE", actual_intensity=1.5)  # 按实际排放值：取 A 列
+    fa = res["免费配额调整"]
+    assert fa["基准值来源"].startswith("A 列") and fa["每吨扣减量区间_tCO2"] == [0.78, 0.975]
+    assert res["每吨成本区间_eur"] == [round(0.525 * PRICE, 2), round(0.72 * PRICE, 2)]
+
+
+@pytest.mark.parametrize("hs_code", ["25232100", "2523210010"])
+def test_free_allocation_absent_without_benchmark_under_6_digit_prefix(tmp_path, monkeypatch, hs_code):
+    """前 6 位下也没有基准值条目（表中只有 25231000，查询 25232100）：不扣减，并说明没有可用的基准值。"""
+    _install_data(tmp_path, monkeypatch, _fa_data())
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam(hs_code, "DE")
+    assert "免费配额调整" not in res
+    assert "该商品没有可用的免费配额基准值" in res["说明"]
+    assert res["每吨成本区间_eur"] == [round(1.39 * 1.1 * PRICE, 2)] * 2
+
+
+def test_free_allocation_zero_deduction_wording(tmp_path, monkeypatch):
+    """调整系数为 0、扣减量为 0：说明如实写“已不再扣减”，说明和总成本说明都不出现“已扣除”。"""
+    _install_data(tmp_path, monkeypatch, _fa_data(policy_version="2034Q1"))
+    _price_ok(monkeypatch)
+    res = cbam.assess_cbam("25231000", "DE", weight_tons=10)
+    assert res["免费配额调整"]["每吨扣减量区间_tCO2"] == [0.0, 0.0]
+    assert "已不再扣减" in res["说明"]
+    assert "已扣除" not in res["免费配额调整"]["note"]
+    assert "已扣除" not in res["说明"] and "已扣除" not in res["总成本"]["说明"]
+    expected = [round(1.3 * 1.1 * PRICE, 2), round(1.39 * 1.1 * PRICE, 2)]
+    assert res["每吨成本区间_eur"] == expected
+    assert res["总成本"]["成本区间_eur"] == [round(x * 10, 2) for x in expected]
+
+
 def test_data_without_free_allocation_keeps_upper_bound(tmp_path, monkeypatch):
     """旧数据文件没有 free_allocation / benchmarks：行为与之前一致（上限估算）。"""
     _install_data(tmp_path, monkeypatch, _data())
@@ -368,6 +419,19 @@ def test_longest_prefix_matching(tmp_path, monkeypatch, hs_code, expected):
     _install_data(tmp_path, monkeypatch, _data())
     res = cbam.assess_cbam(hs_code, "DE", fetch_price=False)  # 不需要碳价：不联网
     assert res["适用"] is True and res["匹配编码"] == expected
+
+
+@pytest.mark.parametrize("fullwidth, halfwidth", [("７２０８", "7208"), ("７２０８５１００", "72085100")])
+def test_fullwidth_digit_codes_match_halfwidth(tmp_path, monkeypatch, fullwidth, halfwidth):
+    """全角数字编码按半角处理：结果与半角编码完全一致。"""
+    _install_data(tmp_path, monkeypatch, _fa_data())
+    _write_price_cache(datetime.now(timezone.utc).date().isoformat())  # 用当日缓存价格，不联网
+
+    res = cbam.assess_cbam(fullwidth, "DE", weight_tons=10, fetch_price=False)
+    assert res == cbam.assess_cbam(halfwidth, "DE", weight_tons=10, fetch_price=False)
+    assert res["hs_code"] == halfwidth and res["适用"] is True and res["匹配编码"] == "7208"
+    assert res["每吨成本区间_eur"] == [round((3.187 * 1.1 - 0.975 * 1.4) * 75.28, 2),
+                                        round((3.187 * 1.1 - 0.975 * 0.4) * 75.28, 2)]
 
 
 @pytest.mark.parametrize("hs_code", ["31056000", "7204", "7204000010"])
@@ -540,3 +604,78 @@ def test_builder_review_flags(tmp_path):
     # 重复构建不会让复核信息倒退
     again = build_cbam_data.build(src, out)
     assert again["policy_version"] == "2027Q1" and again["reviewed_at"] == "2027-01-05"
+
+
+def _benchmark_workbook(path: Path) -> None:
+    """生成基准值表（Benchmarks 工作表）：列依次为 CN 编码、描述、A 列、A 列工艺路线、B 列、B 列工艺路线。"""
+    openpyxl = pytest.importorskip("openpyxl", reason="构建 CBAM 数据需要 openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Benchmarks"
+    ws.append(["CN Code", "Description", "A", "route", "B", "route"])
+    ws.append(["7208 10 00", "goods 72081000", 2.23, "(A)", 1.37, "(B)"])
+    ws.append(["7208 51 20", "goods 72085120", 1.0, "(A)"])       # 行末 B 列的两格为空
+    ws.append([None, None, None, None, 0.4, "(B)"])                # 续行：沿用上一个编码
+    ws.append(["72085200", "goods 72085200", None, None, 0.6])     # 行末 B 列工艺路线为空
+    wb.save(path)
+
+
+def test_load_benchmarks_reads_rows_with_trailing_empty_cells(tmp_path):
+    """行末单元格为空的表格：load_benchmarks 不报错，且 A 列、B 列的数值读取正确。"""
+    path = tmp_path / "benchmarks.xlsx"
+    _benchmark_workbook(path)
+    out = build_cbam_data.load_benchmarks(path)
+    assert out == {
+        "72081000": {"a": [{"value": 2.23, "route": "(A)"}], "b": [{"value": 1.37, "route": "(B)"}]},
+        "72085120": {"a": [{"value": 1.0, "route": "(A)"}], "b": [{"value": 0.4, "route": "(B)"}]},
+        "72085200": {"a": [], "b": [{"value": 0.6, "route": ""}]},
+    }
+
+
+def test_load_benchmarks_pads_rows_with_fewer_than_6_columns(tmp_path, monkeypatch):
+    """读取器返回的行不足 6 列（行末空单元格缺失）时按空值补齐，不因下标越界报错。"""
+    class _Sheet:
+        def iter_rows(self, **kwargs):
+            return iter([("72085120", "goods 72085120", 1.0, "(A)"),
+                         ("72085200", "goods 72085200", None, None, 0.6)])
+
+    class _Workbook:
+        sheetnames = ["Benchmarks"]
+
+        def __getitem__(self, title):
+            return _Sheet()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(build_cbam_data, "_open_workbook", lambda path: _Workbook())
+    out = build_cbam_data.load_benchmarks(tmp_path / "benchmarks.xlsx")
+    assert out == {
+        "72085120": {"a": [{"value": 1.0, "route": "(A)"}], "b": []},
+        "72085200": {"a": [], "b": [{"value": 0.6, "route": ""}]},
+    }
+
+
+def test_builder_warns_when_benchmark_file_missing(tmp_path, capsys):
+    """配置了免费配额但基准值文件不存在：构建继续，输出中明确提示免费配额调整未写入数据文件。"""
+    src = _synthetic_sources(tmp_path)
+    cfg_path = src / "sources.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["free_allocation"] = FA
+    cfg["sources"].append({"file": "benchmarks.xlsx", "role": "benchmarks",
+                           "title": "benchmarks", "url": "https://example.org/4"})
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    out = tmp_path / "cbam_codes.json"
+
+    payload = build_cbam_data.build(src, out, as_of="2026-12-05")
+    assert "免费配额调整未写入数据文件（基准值文件不存在）" in capsys.readouterr().out
+    assert "free_allocation" not in payload and "benchmarks" not in payload
+    assert payload["policy_version"] == "2026Q4" and payload["goods"]
+
+    # 基准值文件就位后正常写入，不再提示
+    _benchmark_workbook(src / "benchmarks.xlsx")
+    payload = build_cbam_data.build(src, out, as_of="2026-12-05")
+    assert "免费配额调整未写入数据文件" not in capsys.readouterr().out
+    assert payload["benchmarks"]["72085120"] == {"a": [{"value": 1.0, "route": "(A)"}],
+                                                 "b": [{"value": 0.4, "route": "(B)"}]}
+    assert payload["free_allocation"]["cbam_factor"] == {"2026": 0.975}

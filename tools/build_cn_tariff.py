@@ -7,6 +7,9 @@
     python -m tools.build_cn_tariff crawl10                     # 2. 抓取 10 位海关商品编号的中文名称 -> data/export/_tariff_code10.jsonl
     python -m tools.build_cn_tariff build                       # 3. 合并生成 cn_tariff.json（并删除两个中间文件）
 
+crawl10 结束时输出抓取失败（品名为空）的编号数量与清单，有失败时以状态码 1 退出；
+失败的编号已以空名称写入中间文件，重新运行 crawl10 会自动重试。
+
 数据来源：
     - 8 位税则号列及品名：国务院关税税则委员会《中华人民共和国进出口税则》（PDF 进口税则部分），
       发布页 https://gss.mof.gov.cn/gzdt/zhengcefabu/ （每年 12 月发布次年税则）
@@ -142,8 +145,27 @@ def _fetch(url: str, stop_at_title: bool = False) -> str:
     return buf.decode("utf-8", "replace")
 
 
-def crawl10(workers: int = 4) -> None:
-    """步骤 2：抓取 10 位海关商品编号的中文名称（可重复执行，已抓取的编号自动跳过）。"""
+def report_crawl10_failures(records: list[dict]) -> int:
+    """输出一轮 crawl10 的抓取失败（品名为空）情况，返回失败数量。
+
+    records 为本轮抓取结果 [{"code10": ..., "name": ...}, ...]；返回值非 0 时
+    命令以状态码 1 退出。
+    """
+    failed = [rec["code10"] for rec in records if not rec.get("name")]
+    if failed:
+        print(f"[crawl10] 抓取失败 {len(failed)} 个"
+              "（品名为空，已写入中间文件；重新运行 crawl10 会自动重试）：", flush=True)
+        print(" ".join(failed), flush=True)
+    else:
+        print("[crawl10] 抓取失败 0 个", flush=True)
+    return len(failed)
+
+
+def crawl10(workers: int = 4) -> int:
+    """步骤 2：抓取 10 位海关商品编号的中文名称（可重复执行，已抓取的编号自动跳过）。
+
+    返回本轮抓取失败（品名为空）的编号数量，0 表示全部成功。
+    """
     codes: set[str] = set()
     for name in HSCIQ_SITEMAPS:
         with urllib.request.urlopen(urllib.request.Request(HSCIQ_BASE.rsplit("/", 2)[0] + "/" + name,
@@ -159,7 +181,7 @@ def crawl10(workers: int = 4) -> None:
     print(f"[crawl10] 共 {len(codes)} 个编号，已完成 {len(done)}，待抓取 {len(todo)}", flush=True)
     lock = threading.Lock()
 
-    def work(code: str) -> None:
+    def work(code: str) -> dict:
         rec = {"code10": code, "name": ""}
         for attempt in range(3):
             try:
@@ -174,13 +196,17 @@ def crawl10(workers: int = 4) -> None:
         with lock:
             with open(CODE10_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
 
     t0 = time.time()
+    records: list[dict] = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for i, _ in enumerate(ex.map(work, todo), 1):
+        for i, rec in enumerate(ex.map(work, todo), 1):
+            records.append(rec)
             if i % 500 == 0:
                 print(f"[crawl10] {i}/{len(todo)}  {time.time() - t0:.0f}s", flush=True)
     print(f"[crawl10] 完成 -> {CODE10_PATH}")
+    return report_crawl10_failures(records)
 
 
 def build() -> None:
@@ -240,7 +266,8 @@ if __name__ == "__main__":
     if cmd == "parse":
         parse(sys.argv[2])
     elif cmd == "crawl10":
-        crawl10(int(sys.argv[2]) if len(sys.argv) > 2 else 4)
+        if crawl10(int(sys.argv[2]) if len(sys.argv) > 2 else 4):
+            sys.exit(1)  # 有抓取失败的编号
     elif cmd == "build":
         build()
     else:

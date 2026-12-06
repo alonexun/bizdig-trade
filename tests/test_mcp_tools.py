@@ -7,7 +7,8 @@
 覆盖:
   1. 服务器配置（name / host / port / streamable_http_path）
   2. 工具注册完整性（6 个 bt_* + docstring 描述非空）
-  3. bt_hs_match：中文/显式编码/税则通道（燃料电池）/无税则字典回退/无匹配（空列表+建议）
+  3. bt_hs_match：中文/显式编码/税则通道（燃料电池）/无税则字典回退/无匹配（空列表+建议）/
+     无效关键词（规范化后为空，返回值附"说明"提示）/长关键词截断与耗时/常见关键词结果不回归
      bt_hs_browse：章节列表 → 品目列表 → HS6 子目逐层收窄
   4. bt_market_screen：默认/区域筛选/GDP 门槛空市场/未知区域
   5. bt_trade_curves：缓存命中 0 配额、实时拉取、软限降级、配额异常、无 key
@@ -17,6 +18,7 @@
 """
 import json
 import os
+import time
 from datetime import datetime, timezone
 
 import anyio
@@ -25,7 +27,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from server.main import mcp
-from tools import comtrade_client
+from tools import comtrade_client, export_compute
 from tools.comtrade_client import ALPHA2_TO_NUMERIC, ComtradeFetcher, QuotaExhausted
 
 
@@ -156,6 +158,68 @@ def test_bt_hs_match_ignores_tariff_note_text():
     assert all(m["hs_code"] != "831190" for m in r["匹配结果"])
     subs = call_tool("bt_hs_browse", {"chapter": "83", "heading": "8311"})["子目列表"]
     assert subs[-1]["hs_code"] == "831190" and subs[-1]["税则号列品名"] == ["其他"]
+
+
+# ── 3b. bt_hs_match 边界：无效关键词 / 过长关键词 ──
+
+LONG_KEYWORD = "用于新能源汽车动力电池系统的高能量密度锂离子电池单体及其配套电池管理系统与热管理系统及整车控制器和相关结构件总成"
+
+
+def test_bt_hs_match_invalid_keyword_returns_no_match():
+    """边界：规范化后为空的关键词（如只有全角逗号）无效 → 0 条匹配。
+    修复前空串是所有税则品名的子串，会返回 20 个任意编码并标为高置信度。"""
+    r = call_tool("bt_hs_match", {"keyword": "，，"})
+    assert r["匹配数量"] == 0 and r["匹配结果"] == []
+    assert export_compute.match_hs_code("，，") == []
+    assert export_compute.match_tariff("，，") == []
+    # 提示文案由计算层给出，并接入工具返回值的"说明"
+    assert "无效" in export_compute.keyword_match_note("，，")
+    assert r["说明"] == export_compute.keyword_match_note("，，")
+
+
+def test_bt_hs_match_long_keyword_truncated_and_fast():
+    """边界：超过 30 个字符的关键词只按前 30 个字符匹配；56 个字符的关键词应在 3 秒内返回。"""
+    assert len(LONG_KEYWORD) == 56
+    started = time.perf_counter()
+    r = call_tool("bt_hs_match", {"keyword": LONG_KEYWORD})
+    assert time.perf_counter() - started < 3
+    assert r["匹配结果"] == call_tool("bt_hs_match", {"keyword": LONG_KEYWORD[:30]})["匹配结果"]
+    assert export_compute.keyword_match_note(LONG_KEYWORD) == "关键词过长，已按前 30 个字符匹配"
+    assert r["说明"] == "关键词过长，已按前 30 个字符匹配"
+
+
+def test_bt_hs_match_common_keyword_results_unchanged():
+    """常见关键词的匹配结果与关键词截断、打分优化上线前一致（编码与得分为上线前实测值）。"""
+    golden = {
+        "锂电池": [("850760", 15), ("851762", 13), ("840810", 11), ("840820", 11), ("850780", 11),
+                 ("382499", 10), ("850650", 10)],
+        "燃料电池": [("850680", 15), ("850131", 15), ("850134", 15)],
+        "氢燃料电池": [("850680", 16), ("850131", 16), ("850134", 16)],
+        "8507": [("8507", 20), ("850710", 15), ("850720", 15)],
+        "编码器": [],
+    }
+    for keyword, expected in golden.items():
+        r = call_tool("bt_hs_match", {"keyword": keyword})
+        assert [(m["hs_code"], m["匹配得分"]) for m in r["匹配结果"]][:len(expected)] == expected
+        # 没有提示时返回值保持不变：不含"说明"字段
+        assert export_compute.keyword_match_note(keyword) == ""
+        assert "说明" not in r
+
+
+@pytest.mark.parametrize("keyword, name, expected", [
+    ("", "锂离子蓄电池", 0),                       # 空关键词不计分
+    ("锂电池", "锂电池", 18),                      # 完全一致
+    ("燃料电池", "输出功率≤750瓦的燃料电池", 15),   # 品名包含关键词
+    ("氢燃料电池", "燃料电池", 16),                # 品名大部分落在关键词里
+    ("氢能", "氢", 14),
+    ("锂电池", "锂离子蓄电池", 10),                # 各字按顺序出现
+    ("锂电池组", "车用锂离子电池组", 16),           # 最长公共子串"电池组"覆盖 75%
+    ("氢燃料电池", "燃料电池用碳电极片", 16),       # 最长公共子串"燃料电池"覆盖 80%
+    ("锂电池组", "锂离子蓄电池", 0),                # 公共子串不足 75%，且不能按顺序取全
+])
+def test_tariff_name_score(keyword, name, expected):
+    """税则品名打分规则（只检查达到计分下限的公共子串，结果与逐个枚举全部子串时相同）。"""
+    assert export_compute._tariff_name_score(keyword, name) == expected
 
 
 def _write_trade_cache(monkeypatch, hs: str, cc: str, fetched_at: str) -> None:

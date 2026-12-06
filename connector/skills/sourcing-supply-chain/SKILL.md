@@ -1,7 +1,7 @@
 ---
 name: sourcing-supply-chain
 description: 货源与供应链调研方法论：产业集群定位、内外贸对比、货源城市清单验证
-version: 1.2.0
+version: 1.2.1
 author: alonexun
 ---
 

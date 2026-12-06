@@ -1,7 +1,7 @@
 ---
 name: export-market-research
 description: 出口目标市场选择与评估方法论：市场粗筛、六维评分、生命周期定位与置信度标注
-version: 1.2.0
+version: 1.2.1
 author: alonexun
 ---
 

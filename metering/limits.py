@@ -34,11 +34,16 @@
 import functools
 import os
 import sys
+import threading
 
 from metering import instrument, store
 
 # 降级返回的固定错误码（与 Comtrade 配额降级的 degraded 语义一致）
 _ERR_QUOTA = "quota_exceeded"
+
+# "检查今日已用次数 + 记录本次调用"的进程内锁：工具在工作线程里并发执行，
+# 同一密钥的并发调用必须逐个完成这两步，否则都会看到"还有余额"而一起放行
+_daily_quota_lock = threading.Lock()
 
 
 def get_daily_limit() -> int:
@@ -95,7 +100,6 @@ def _signup_hint() -> str:
 # ── 拉取额度（未命中收费）──
 # 已入库的贸易数据免费读；工具调用触发向 UN Comtrade 拉取新数据时，
 # 消耗该密钥 1 次拉取额度。默认 3 次/日，可按 Key 单独调高。
-_ERR_FETCH_QUOTA = "fetch_quota_exceeded"
 
 
 def get_fetch_limit() -> int:
@@ -237,18 +241,27 @@ def limit_tool(instrumented_fn, tool_name: str):
     @functools.wraps(instrumented_fn)
     def wrapper(*args, **kwargs):
         api_key = _identity(instrument.get_api_key())
-        allowed, used, limit = check_quota(api_key)
-        if not allowed:
-            try:
-                store.log_call(
-                    api_key=api_key, tool=tool_name, duration_ms=0.0,
-                    cache_hit=None, comtrade_calls=0, ok=False,
-                    err=f"{_ERR_QUOTA} ({used}/{limit})")
-            except Exception:  # noqa: BLE001 —— 记录失败不影响降级返回
-                pass
-            return _quota_exceeded_result(api_key, used, limit)
+        with _daily_quota_lock:
+            allowed, used, limit = check_quota(api_key)
+            if not allowed:
+                try:
+                    store.log_call(
+                        api_key=api_key, tool=tool_name, duration_ms=0.0,
+                        cache_hit=None, comtrade_calls=0, ok=False,
+                        err=f"{_ERR_QUOTA} ({used}/{limit})")
+                except Exception:  # noqa: BLE001 —— 记录失败不影响降级返回
+                    pass
+                return _quota_exceeded_result(api_key, used, limit)
 
-        result = instrumented_fn(*args, **kwargs)
+            # 检查与记录在同一把锁内完成：放行的同时写入本次调用的占位记录，
+            # 并发的下一次调用据此看到"额度已用完"
+            token = instrument.reserve_call_record(tool_name) if limit > 0 else None
+        try:
+            result = instrumented_fn(*args, **kwargs)
+        finally:
+            if token is not None:
+                instrument.finish_call_record(token)
+
         if isinstance(result, dict) and limit > 0:
             result["quota"] = _quota_info(used + 1, limit, first_today=(used == 0))
         return result

@@ -14,13 +14,36 @@ _PAD_L, _PAD_R, _PAD_T, _PAD_B = 70, 24, 20, 46
 _COLORS = ("#1f6feb", "#e07b39", "#2a9d8f", "#8e44ad", "#c0392b")
 
 
-def fmt_num(value) -> str:
-    """统一的数值格式：None → "—"；金额类保留 2 位小数并加千分位；其余原样。"""
+def _indicator_kind(name) -> str:
+    """按指标名判断数值的展示类型：增长率、份额为百分比；标明币种的为金额；其余按数值类型。"""
+    name = str(name)
+    if any(mark in name for mark in ("增长率", "份额")):
+        return "percent"
+    if any(mark in name for mark in ("（美元）", "（欧元）")):
+        return "amount"
+    return "number"
+
+
+def fmt_num(value, kind: str = "number") -> str:
+    """按类型格式化数值：None → "—"；bool → "是"/"否"。
+
+    kind="number"（默认，按数值类型）：int（园区数、候选市场数等）不带小数位，其余小数（评分等）
+    保留 2 位小数并加千分位；kind="amount"（金额）：不论整数还是小数都保留 2 位小数并加千分位；
+    kind="percent"（增长率、份额）：百分比，保留 2 位小数；
+    两个数字组成的列表（成本区间）显示为"下限 ~ 上限"。
+    """
     if value is None:
         return "—"
     if isinstance(value, bool):
         return "是" if value else "否"
+    if isinstance(value, list) and len(value) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
+        return f"{fmt_num(value[0], kind)} ~ {fmt_num(value[1], kind)}"
     if isinstance(value, (int, float)):
+        if kind == "percent":
+            return f"{value:.2%}"
+        if isinstance(value, int) and kind != "amount":
+            return f"{value:,}"
         return f"{value:,.2f}"
     return str(value)
 
@@ -75,7 +98,7 @@ def line_chart_svg(labels: list[str], series: list[tuple[str, list[float | None]
         parts.append(f"<line x1=\"{_PAD_L}\" y1=\"{yy:.1f}\" x2=\"{_W - _PAD_R}\" y2=\"{yy:.1f}\" "
                      f"stroke=\"#e5e7eb\" stroke-width=\"1\"/>")
         parts.append(f"<text x=\"{_PAD_L - 6}\" y=\"{yy + 4:.1f}\" text-anchor=\"end\" "
-                     f"class=\"tick\">{fmt_num(round(value, 2))}</text>")
+                     f"class=\"tick\">{fmt_num(round(value, 2), 'amount')}</text>")
     # X 轴标签（标签过多时隔一个显示）
     stride = 1 if n <= 12 else 2
     for i, label in enumerate(labels):
@@ -165,12 +188,13 @@ def build_html(report: dict) -> str:
         series = [(name, line.get(name)) for name in ("目标国自华进口", "中国全球出口")]
         parts.append(legend_html(series))
         parts.append(line_chart_svg(line.get("标签", []), series))
-        rows = [[label, fmt_num(line["目标国自华进口"][i]), fmt_num(line["中国全球出口"][i])]
+        rows = [[label, fmt_num(line["目标国自华进口"][i], 'amount'), fmt_num(line["中国全球出口"][i], 'amount')]
                 for i, label in enumerate(line.get("标签", []))]
         parts.append(_table(["季度", "目标国自华进口（美元）", "中国全球出口（美元）"], rows))
     if bars:
         parts.append(bar_chart_svg([(b["国家"], b["评分"]) for b in bars]))
-        rows = [[str(i + 1), b["国家"], b["国家代码"], fmt_num(b["评分"]), fmt_num(b.get("进口规模_usd"))]
+        rows = [[str(i + 1), b["国家"], b["国家代码"], fmt_num(b["评分"]),
+                 fmt_num(b.get("进口规模_usd"), 'amount')]
                 for i, b in enumerate(bars)]
         parts.append(_table(["排名", "国家", "国家代码", "评分", "进口规模（美元）"], rows))
     if not line and not bars:
@@ -180,14 +204,14 @@ def build_html(report: dict) -> str:
     # 2. 结构化信息：字段表
     parts.append("<section><h2>关键指标</h2>")
     parts.append(_table(["指标", "数值", "说明"],
-                        [[k["指标"], fmt_num(k["数值"]), k.get("说明", "")]
+                        [[k["指标"], fmt_num(k["数值"], _indicator_kind(k["指标"])), k.get("说明", "")]
                          for k in report.get("关键指标") or []]))
     parts.append("</section>")
 
     fields = []
     bilateral = report.get("双边贸易额")
     if bilateral:
-        fields.append(["目标国自华进口额（美元）", fmt_num(bilateral.get("目标国自华进口额_usd"))])
+        fields.append(["目标国自华进口额（美元）", fmt_num(bilateral.get("目标国自华进口额_usd"), 'amount')])
         fields.append(["年度", bilateral.get("年度")])
     cbam = report.get("碳关税")
     if cbam:
@@ -195,7 +219,7 @@ def build_html(report: dict) -> str:
         if cbam.get("适用"):
             cost = cbam.get("每吨成本区间_eur") or [None, None]
             fields.append(["碳关税每吨成本区间（欧元）",
-                           f"{fmt_num(cost[0])} ~ {fmt_num(cost[1])}"])
+                           f"{fmt_num(cost[0], 'amount')} ~ {fmt_num(cost[1], 'amount')}"])
             fields.append(["碳关税风险等级", cbam.get("风险等级")])
         fields.append(["碳关税政策版本", cbam.get("政策版本")])
     if fields:
