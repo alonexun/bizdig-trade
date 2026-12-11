@@ -77,6 +77,23 @@ def test_list_tools_registers_all_six():
             assert desc and len(desc.strip()) > 20, f"{name} 缺少中文 docstring"
 
 
+def test_list_tools_declare_read_only():
+    """全部 bt_ 工具声明 readOnlyHint=true 且不声明 destructive——宿主与验收器据此识别只读工具。"""
+
+    async def _run():
+        async with create_connected_server_and_client_session(mcp) as session:
+            await session.initialize()
+            resp = await session.list_tools()
+            return {t.name: t.annotations for t in resp.tools}
+
+    tools = anyio.run(_run)
+    bt_tools = {n: a for n, a in tools.items() if n.startswith("bt_")}
+    assert len(bt_tools) == 9
+    for name, ann in bt_tools.items():
+        assert ann is not None and ann.readOnlyHint is True, f"{name} 未声明 readOnlyHint"
+        assert ann.destructiveHint is not True, f"{name} 不得声明 destructiveHint"
+
+
 # ── 3. bt_hs_match ──
 
 def test_bt_hs_match_chinese_keyword():
@@ -395,6 +412,10 @@ def test_bt_trade_curves_comtrade_fetch(monkeypatch):
     # CAGR = (近4季和-上4季和)/上4季和 = (860-460)/460
     assert abs(r["CAGR"] - round((860 - 460) / 460, 4)) < 1e-9
     assert r["lifecycle_stage"] == "growing"
+    # 机器可读的数据日期/单位/来源（评审要求：不能让示例或估计值冒充实际统计结果）
+    assert r["unit"] == "USD"
+    assert r["source"].startswith("UN Comtrade")
+    assert "data_as_of" in r
 
 
 def test_bt_trade_curves_soft_limit_degraded(monkeypatch):
@@ -469,6 +490,8 @@ def test_bt_bilateral_mock_success(monkeypatch):
     assert r["data_source"] == "comtrade"
     assert r["degraded"] is False
     assert "mirror" in r["数据口径"]
+    assert r["unit"] == "USD" and r["source"].startswith("UN Comtrade")
+    assert "data_as_of" in r
 
 
 def test_bt_bilateral_unknown_country():
@@ -476,7 +499,7 @@ def test_bt_bilateral_unknown_country():
     r = call_tool("bt_bilateral", {"hs_code": "850760", "country": "XX"})
     assert "XX" not in ALPHA2_TO_NUMERIC
     assert r["degraded"] is True
-    assert r["目标国自华进口额_usd"] == 0
+    assert r["目标国自华进口额_usd"] is None
     assert "未知国家代码" in r["说明"]
 
 
@@ -505,7 +528,7 @@ def test_bt_bilateral_no_api_key():
 
     assert r["degraded"] is True
     assert "COMTRADE_API_KEY" in r["说明"]
-    assert r["目标国自华进口额_usd"] == 0
+    assert r["目标国自华进口额_usd"] is None
 
 
 # ── 7. bt_industry_map / bt_validate ──

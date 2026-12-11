@@ -654,12 +654,15 @@ def pre_filter_markets(hs_matches: list[dict], top_n: int = 10,
         existing_codes = {m["country_code"] for m in markets}
         for code in countries:
             if code not in existing_codes:
+                # 字典外国家的 GDP 为内置估算值，必须带 gdp_is_estimate 标记，
+                # 不得冒充 WDI 实际统计值
                 markets.append({
                     "country_code": code,
                     "name_cn": _NAME_FALLBACK.get(code, code),
                     "gdp_usd": _GDP_FALLBACK.get(code, 0),
                     "gdp_per_capita_usd": 0,
                     "gdp_growth_pct": 0,
+                    "gdp_is_estimate": True,
                 })
 
     # 按 GDP 排序
@@ -747,9 +750,9 @@ def analyze_lifecycle_trend(country_code: str, hs_code: str = "850760") -> dict:
                 "global_quarterly_data": global_quarterly,
                 "global_quarterly_labels": hs_trend.get("global_quarterly_labels", []),
                 "lifecycle_stage": "unknown",
-                "import_growth_rate": 0,
-                "bilateral_import_growth_rate": 0,
-                "china_export_growth_rate": 0,
+                "import_growth_rate": None,
+                "bilateral_import_growth_rate": None,
+                "china_export_growth_rate": None,
                 "import_growth_sufficient": False,
                 "bilateral_import_sufficient": False,
                 "china_export_growth_sufficient": False,
@@ -764,9 +767,9 @@ def analyze_lifecycle_trend(country_code: str, hs_code: str = "850760") -> dict:
         "quarterly_labels": [],
         "china_export_quarterly": [],
         "lifecycle_stage": "unknown",
-        "import_growth_rate": 0,
-        "bilateral_import_growth_rate": 0,
-        "china_export_growth_rate": 0,
+        "import_growth_rate": None,
+        "bilateral_import_growth_rate": None,
+        "china_export_growth_rate": None,
         "import_growth_sufficient": False,
         "bilateral_import_sufficient": False,
         "china_export_growth_sufficient": False,
@@ -899,30 +902,30 @@ def enrich_geo(clusters: list[dict]) -> list[dict]:
     return enriched
 
 
-def _calc_growth_rate(quarterly_values: list[float]) -> float:
-    """计算年化增长率（YoY同比优先，抗单季异常）。
+def _calc_growth_rate(quarterly_values: list[float]) -> float | None:
+    """计算年化增长率（YoY同比优先，抗单季异常）。不可比时返回 None，不编造数值。
 
     - ≥8 季度：YoY = (近4季和 - 上4季和) / 上4季和  ← 4季求和稀释单季异常，最直观
     - 4-7 季度：半程比较 = (后半均值 - 前半均值) / 前半均值  ← 数据不足整年同比时的回退
-    - <4 季度：返回 0.0（样本过少）
-    负值按 0 处理；上期为0本期有值记为 1.0。
+    - <4 季度：返回 None（样本过少，增长率不可得）
+    - 负值按 0 处理；上期合计为 0 时增长率在数学上不可比，返回 None（不记为 100%）。
     """
     n = len(quarterly_values)
     if n < 4:
-        return 0.0
+        return None
     vals = [v if v > 0 else 0.0 for v in quarterly_values]
     if n >= 8:
         recent = sum(vals[-4:])
         prev = sum(vals[-8:-4])
         if prev > 0:
             return (recent - prev) / prev
-        return 1.0 if recent > 0 else 0.0
+        return None
     half = max(1, n // 2)
     recent_avg = sum(vals[-half:]) / half
     prev_avg = sum(vals[:half]) / half
     if prev_avg > 0:
         return (recent_avg - prev_avg) / prev_avg
-    return 1.0 if recent_avg > 0 else 0.0
+    return None
 
 
 def _analyze_lifecycle_dual(import_quarterly: list[float],
@@ -945,13 +948,13 @@ def _analyze_lifecycle_dual(import_quarterly: list[float],
     if n < 4:
         return {
             "lifecycle_stage": "unknown",
-            "import_growth_rate": 0,
-            "bilateral_import_growth_rate": 0,
-            "china_export_growth_rate": 0,
+            "import_growth_rate": None,
+            "bilateral_import_growth_rate": None,
+            "china_export_growth_rate": None,
             "data_points": n,
         }
 
-    # 指标1: 目标国全球总进口增长率（生命周期判定核心）
+    # 指标1: 目标国全球总进口增长率（生命周期判定核心）；不可得（None）时生命周期未知
     if global_quarterly and len(global_quarterly) >= 4:
         global_import_growth = _calc_growth_rate(global_quarterly)
         global_sufficient = len(global_quarterly) >= 8
@@ -965,10 +968,13 @@ def _analyze_lifecycle_dual(import_quarterly: list[float],
 
     # 中国全球出口增长率（仅图表辅助参考）
     china_growth = _calc_growth_rate(china_export_quarterly)
-    growth_diff = china_growth - global_import_growth
+    growth_diff = (china_growth - global_import_growth
+                   if china_growth is not None and global_import_growth is not None else None)
 
-    # 用全球总进口增长率判定生命周期（±5% 阈值）
-    if global_import_growth > 0.05:
+    # 用全球总进口增长率判定生命周期（±5% 阈值）；增长率不可得时生命周期未知
+    if global_import_growth is None:
+        stage = "unknown"
+    elif global_import_growth > 0.05:
         stage = "growing"
     elif global_import_growth < -0.05:
         stage = "declining"
@@ -977,13 +983,13 @@ def _analyze_lifecycle_dual(import_quarterly: list[float],
 
     return {
         "lifecycle_stage": stage,
-        "import_growth_rate": round(global_import_growth, 4),
-        "bilateral_import_growth_rate": round(bilateral_growth, 4),
-        "china_export_growth_rate": round(china_growth, 4),
+        "import_growth_rate": round(global_import_growth, 4) if global_import_growth is not None else None,
+        "bilateral_import_growth_rate": round(bilateral_growth, 4) if bilateral_growth is not None else None,
+        "china_export_growth_rate": round(china_growth, 4) if china_growth is not None else None,
         "import_growth_sufficient": global_sufficient,
         "bilateral_import_sufficient": len(import_quarterly) >= 8,
         "china_export_growth_sufficient": len(china_export_quarterly) >= 8,
-        "growth_diff": round(growth_diff, 4),
+        "growth_diff": round(growth_diff, 4) if growth_diff is not None else None,
         "data_points": n,
     }
 

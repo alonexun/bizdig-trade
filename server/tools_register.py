@@ -25,10 +25,14 @@ import os
 import threading
 
 import anyio
+from mcp.types import ToolAnnotations
 
 from metering import instrument, limits
 from metering.instrument import instrument_tool
 from tools import cbam, cluster_counts, comtrade_client, export_compute, report_builder, trade_store
+
+# 贸易金额类返回的来源归属（机器可读）：数据无论缓存还是实时拉取，原始来源均为 UN Comtrade
+_TRADE_SOURCE = "UN Comtrade Plus API（comtradeplus.un.org，联合国统计司 UNSD）"
 from tools.comtrade_client import (
     ALPHA2_TO_NUMERIC,
     ComtradeFetcher,
@@ -199,6 +203,9 @@ def bt_hs_match(keyword: str) -> dict:
         建议 = ["匹配置信度低：请核对各结果的“税则品名”，或调用 bt_hs_browse 按章节逐层查看税则品名后再确定编码"]
 
     result = {"关键词": kw, "匹配数量": len(结果), "匹配结果": 结果, "建议": 建议}
+    tariff_meta = _load_dict("cn_tariff").get("_meta") or {}
+    if tariff_meta.get("built_at"):
+        result["税则数据截至"] = tariff_meta["built_at"]   # 税则每年更新一次
     note = export_compute.keyword_match_note(kw)   # 关键词无效 / 过长时的提示，正常时为空
     if note:
         result["说明"] = note
@@ -224,8 +231,13 @@ def bt_hs_browse(chapter: str = "", heading: str | None = None) -> dict:
     说明:
         - 典型用法：先不传参取章节列表 → 传 chapter 取品目列表 → 再传 heading
           取子目列表，逐层缩小范围，最后把选定的 hs_code 传给其他 bt_ 工具。
+        - "税则数据截至"为税则字典的构建日期（《中华人民共和国进出口税则》每年更新一次）。
     """
-    return browse_tariff(chapter, heading)
+    result = browse_tariff(chapter, heading)
+    tariff_meta = _load_dict("cn_tariff").get("_meta") or {}
+    if tariff_meta.get("built_at"):
+        result["税则数据截至"] = tariff_meta["built_at"]
+    return result
 
 
 # ═══════════════════════════════════════════
@@ -247,13 +259,15 @@ def bt_market_screen(hs_code: str, region: str | None = None,
         {"hs_code": "850760", "市场数量": 3, "市场列表": [
              {"国家代码": "VN", "国家": "越南", "GDP_usd": 4.3e11,
               "人均GDP_usd": 4300.0, "GDP增长率_pct": 5.0,
-              "进口规模_usd": 0, "生命周期阶段": "unknown", "评分": 0.41}],
+              "进口规模_usd": null, "生命周期阶段": "unknown", "评分": 0.41}],
          "说明": "区域=东南亚（10 国）"}
 
     说明:
         - 评分（0-1，确定性公式）= 0.6*min(GDP/5万亿美元, 1)
           + 0.4*min(max(GDP增长率%,0)/5, 1)，按评分降序排列。
-        - 进口规模取自本地缓存（UN Comtrade 拉取历史），无缓存时为 0。
+        - 进口规模取自本地缓存（UN Comtrade 拉取历史），尚未入库时为 null（不是 0）。
+        - GDP 等宏观指标来自世界银行 WDI（data_as_of 以字典版本为准）；个别字典外国家
+          的 GDP 为平台内置估算值，条目会带 gdp_is_estimate=true 标记。
         - 区域不存在或筛选条件过严时返回空市场列表与中文说明，不报错。
     """
     hs = (hs_code or "").strip()
@@ -286,6 +300,7 @@ def bt_market_screen(hs_code: str, region: str | None = None,
     markets = pre_filter_markets([{"hscode": hs}], top_n=10, countries=countries)
 
     列表 = []
+    估算国 = 0
     for m in markets:
         gdp = m.get("gdp_usd", 0)
         if min_gdp is not None and gdp < min_gdp:
@@ -295,20 +310,29 @@ def bt_market_screen(hs_code: str, region: str | None = None,
         hs_trend = trend.get(hs, {}) if isinstance(trend, dict) else {}
         增长 = m.get("gdp_growth_pct", 0) or 0
         评分 = round(0.6 * min(gdp / 5e12, 1) + 0.4 * min(max(增长, 0) / 5, 1), 3)
-        列表.append({
+        年进口额 = hs_trend.get("annual_import_value")
+        item = {
             "国家代码": m["country_code"],
             "国家": m.get("name_cn", m["country_code"]),
             "GDP_usd": gdp,
             "人均GDP_usd": m.get("gdp_per_capita_usd", 0),
             "GDP增长率_pct": 增长,
-            "进口规模_usd": hs_trend.get("annual_import_value") or 0,
+            # null = 该市场的贸易数据尚未入库（不是进口额为零）
+            "进口规模_usd": round(年进口额, 2) if 年进口额 else None,
             "生命周期阶段": analyze_lifecycle_trend(m["country_code"], hs).get(
                 "lifecycle_stage", "unknown"),
             "评分": 评分,
-        })
+        }
+        # 字典外国家的 GDP 为内置估算值（pre_filter_markets 的回退表），必须标注
+        if m.get("gdp_is_estimate"):
+            item["gdp_is_estimate"] = True
+            估算国 += 1
+        列表.append(item)
     列表.sort(key=lambda x: -x["评分"])
 
     说明 = "；".join(条件) if 条件 else "全市场 GDP 前 10"
+    if 估算国:
+        说明 += f"；{估算国} 个国家的 GDP 为平台内置估算值（gdp_is_estimate=true，非 WDI 统计）"
     if not 列表:
         说明 += "。当前筛选条件下无匹配市场，建议放宽区域或降低 GDP 门槛"
     return {"hs_code": hs, "市场数量": len(列表), "市场列表": 列表, "说明": 说明}
@@ -356,11 +380,12 @@ def _request_failure_note(failures: int) -> str:
 def _curves_payload(hs: str, cc: str, result: dict, source: str,
                    degraded: bool, note: str, used_hs_code: str | None = None) -> dict:
     季度 = result.get("quarterly_data", [])
-    cagr = round(_calc_growth_rate(季度), 4) if len(季度) >= 8 else None
+    raw_cagr = _calc_growth_rate(季度) if len(季度) >= 8 else None
+    cagr = round(raw_cagr, 4) if raw_cagr is not None else None
     used = used_hs_code or hs
     if used != hs:
         note += f"；库内没有 {len(hs)} 位编码的数据，实际使用 {len(used)} 位编码 {used} 的数据"
-    return {
+    payload = {
         "hs_code": hs,
         "国家代码": cc,
         "进口季度数据": 季度,
@@ -373,8 +398,14 @@ def _curves_payload(hs: str, cc: str, result: dict, source: str,
         "data_source": source,
         "used_hs_code": used,
         "degraded": degraded,
-        "说明": note + ("" if cagr is not None else "；有效季度不足 8 期，CAGR 不可得"),
+        # 机器可读的数据日期/单位/来源：金额单位一律为美元；数据截至为库内最近核对时间
+        "unit": "USD",
+        "data_as_of": result.get("fetched_at", ""),
+        "source": _TRADE_SOURCE,
+        "说明": note + ("" if cagr is not None else
+                        "；有效季度不足 8 期或上期合计为 0，CAGR 不可得（null）"),
     }
+    return payload
 
 
 def _curves_unavailable(hs: str, cc: str, note: str) -> dict:
@@ -405,6 +436,8 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
          "中国出口季度数据": [...], "CAGR": -0.12,
          "lifecycle_stage": "declining", "data_source": "cache",
          "used_hs_code": "854330",
+         "unit": "USD", "data_as_of": "2026-12-05T12:47:26+00:00",
+         "source": "UN Comtrade Plus API（comtradeplus.un.org，联合国统计司 UNSD）",
          "degraded": false, "说明": "数据来自平台已入库的贸易数据（0 次 API 调用，不消耗拉取额度）"}
 
     说明:
@@ -423,7 +456,9 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
         - 库内没有 6 位编码的数据、改用 4 位（或 2 位）编码的数据时，used_hs_code 给出
           实际使用的编码，并在"说明"中注明。
         - CAGR 为进口季度序列的年化增长率（近4季和 vs 上4季和，YoY 口径），
-          有效季度不足 8 期时为 null。
+          有效季度不足 8 期或上 4 季合计为 0 时为 null（不编造增长率）。
+        - 金额单位一律为美元（unit=USD）；data_as_of 为库内该数据最近一次核对的 UTC 时间；
+          source 为原始数据来源归属（UN Comtrade，无论缓存还是实时拉取）。
         - lifecycle_stage: growing（需求扩张）/ stable / declining / unknown。
         - 未配置 COMTRADE_API_KEY、触发每日配额软限（450 次）、响应超过等待上限时
           返回 degraded=true 与中文说明，不抛异常；拉取在后台继续，稍后重试即可读库。
@@ -525,20 +560,27 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
 #  4. 双边贸易额
 # ═══════════════════════════════════════════
 
-def _bilateral_payload(hs: str, cc: str, value: float, year: str,
-                       source: str, degraded: bool, note: str) -> dict:
-    return {
+def _bilateral_payload(hs: str, cc: str, value: float | None, year: str,
+                       source: str, degraded: bool, note: str,
+                       checked_at: str = "") -> dict:
+    payload = {
         "hs_code": hs,
         "国家代码": cc,
+        # 无数据时为 null 而不是 0：0 会被误读为"进口额为零"
         "目标国自华进口额_usd": value,
         "年度": year,
         "数据口径": "目标国报告自华进口（mirror：reporter=目标国, partner=156, flow=M）",
         "data_source": source,
+        "unit": "USD",
+        "data_as_of": checked_at,
         # 年度数据只按请求的编码查询和入库，不做编码回退，实际使用的编码即请求的编码
         "used_hs_code": hs,
         "degraded": degraded,
         "说明": note,
     }
+    if value:
+        payload["source"] = _TRADE_SOURCE
+    return payload
 
 
 def bt_bilateral(hs_code: str, country: str) -> dict:
@@ -552,11 +594,15 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
         {"hs_code": "850760", "国家代码": "VN",
          "目标国自华进口额_usd": 23980184.0, "年度": "2023",
          "数据口径": "目标国报告自华进口（mirror...）",
-         "data_source": "cache", "used_hs_code": "850760", "degraded": false, "说明": "..."}
+         "data_source": "cache", "used_hs_code": "850760", "degraded": false,
+         "unit": "USD", "data_as_of": "2026-12-01T08:00:00+00:00",
+         "source": "UN Comtrade Plus API（comtradeplus.un.org，联合国统计司 UNSD）", "说明": "..."}
 
     说明:
         - 年度数据自动按年份候选链回退（默认去年起向前 4 年），避开
           UN Comtrade 年度数据 12-18 个月的发布滞后。
+        - 金额单位为美元（unit=USD）；data_as_of 为库内该年份最近一次核对的 UTC 时间；
+          无数据时"目标国自华进口额_usd"为 null（不是 0，0 会被误读为"进口额为零"）。
         - 结果按年份长期入库：已入库时直接读库（data_source="cache"，不消耗拉取额度）；
           需要拉取缺失年份时消耗该 API Key 1 次拉取额度（data_source="comtrade"）。
         - hs_code 去掉空格和点后必须是 4 到 10 位数字，country 必须是已支持的 ISO alpha-2
@@ -573,40 +619,41 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
     cc = (country or "").strip().upper()
     error = _input_error(hs, cc)
     if error:
-        return _bilateral_payload(hs, cc, 0, "", "unavailable", True, error)
+        return _bilateral_payload(hs, cc, None, "", "unavailable", True, error)
 
     years = ComtradeFetcher._annual_year_candidates()
     value, year = trade_store.annual_best(trade_store.KIND_BILATERAL, hs, cc, years)
     if value and not trade_store.bilateral_needs_fetch(hs, cc, years):
         return _bilateral_payload(
-            hs, cc, value, year, "cache", False,
-            "数据来自平台已入库的贸易数据（0 次 API 调用，不消耗拉取额度）")
+            hs, cc, round(value, 2), year, "cache", False,
+            "数据来自平台已入库的贸易数据（0 次 API 调用，不消耗拉取额度）",
+            checked_at=trade_store.annual_checked_at(trade_store.KIND_BILATERAL, hs, cc, year))
 
     if trade_store.has_no_data(hs, cc, "bilateral"):
         return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             "UN Comtrade 年度候选链（近 4 年）内无该产品数据（24 小时内不重复查询，之后可再试）")
     if not trade_store.bilateral_needs_fetch(hs, cc, years):
         # 候选年份都已核对过（核对后确无数据的年份在库内保留 7 天）：没有年份需要拉取，
         # 不扣额度、不发请求
         return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             "UN Comtrade 年度候选链（近 4 年）内无该产品数据（库内各年份已核对，核对结果 7 天内有效；"
             "此次不消耗拉取额度）")
     fetcher = get_fetcher()
     if not fetcher.api_key:
         return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             "未配置 COMTRADE_API_KEY，无法拉取真实双边数据")
     if comtrade_client._daily_call_count >= ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT:
         return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             f"今日 Comtrade 配额已达软限（{ComtradeFetcher.DAILY_QUOTA_SOFT_LIMIT} 次/日），"
             "本次拉取已降级跳过，请明日重试")
 
     allowed, fetch_quota = _fetch_credit_gate("bt_bilateral", ("bilateral", hs, cc))
     if not allowed:
-        payload = _bilateral_payload(hs, cc, 0, "", "unavailable", True,
+        payload = _bilateral_payload(hs, cc, None, "", "unavailable", True,
                                      fetch_quota["message"])
         payload["fetch_quota"] = fetch_quota
         return payload
@@ -616,21 +663,23 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
             lambda: fetcher.fetch_bilateral_from_china(hs, [cc]), ("bilateral", hs, cc))
     except QuotaExhausted:
         payload = _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             "Comtrade 每日配额已耗尽，本次拉取已降级跳过，不抛出异常")
         payload["fetch_quota"] = fetch_quota
         return payload
     if not done:
         return _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             f"UN Comtrade 响应缓慢，本次已等待 {get_fetch_budget():.0f} 秒，请稍后重试")
     entry = result.get(cc, {}) or {}
     failures = entry.get("request_failures", 0)
     if entry.get("data_source") == "UNComtrade_API":
+        hit_year = entry.get("year", "")
         payload = _bilateral_payload(
             hs, cc, entry.get("import_value_usd", 0),
-            entry.get("year", ""), "comtrade", False,
-            "镜像口径：目标国报告自华年度进口总额（本次向 UN Comtrade 拉取，消耗 1 次拉取额度，数据已长期入库）")
+            hit_year, "comtrade", False,
+            "镜像口径：目标国报告自华年度进口总额（本次向 UN Comtrade 拉取，消耗 1 次拉取额度，数据已长期入库）",
+            checked_at=trade_store.annual_checked_at(trade_store.KIND_BILATERAL, hs, cc, hit_year))
         if failures:
             payload["incomplete"] = True
             payload["request_failures"] = failures
@@ -640,7 +689,7 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
     if failures:
         # 没有取到数据且有请求失败：是请求失败，不是该产品无数据（库内不记"无数据"标记）
         payload = _bilateral_payload(
-            hs, cc, 0, "", "unavailable", True,
+            hs, cc, None, "", "unavailable", True,
             f"本次向 UN Comtrade 的拉取有 {failures} 个请求失败，未能取得目标国自华年度进口额；"
             "失败的年份尚未入库，稍后重试会再消耗 1 次拉取额度（本次已扣除的拉取额度不退还）")
         payload["request_failures"] = failures
@@ -648,7 +697,7 @@ def bt_bilateral(hs_code: str, country: str) -> dict:
     err = entry.get("error", "")
     note = "UN Comtrade 年度候选链（近 4 年）内无该产品数据"
     return _bilateral_payload(
-        hs, cc, 0, entry.get("year", ""), "unavailable", True,
+        hs, cc, None, entry.get("year", ""), "unavailable", True,
         f"{note}：{err}" if err else note)
 
 # ═══════════════════════════════════════════
@@ -703,6 +752,19 @@ def bt_industry_map(keyword: str, top_n: int | None = None) -> dict:
             if ranking is None:
                 说明 = f"园区排名字典中暂无「{industry_name}」的统计，已回退为行业主要集聚城市"
 
+    # 园区数据的覆盖范围与构建日期（机器可读）：仅"产业"标签可归属行业的园区参与排名，
+    # 标签为"其他/空"的园区不计入，避免把覆盖率误读为全量统计
+    meta = (cluster_counts.load_cluster_counts() or {}).get("meta") or {}
+    园区数据 = {}
+    if meta:
+        园区数据 = {
+            "构建日期": meta.get("built_at", ""),
+            "园区总数": meta.get("total_parks"),
+            "参与排名园区数": meta.get("parks_mapped"),
+            "未归属行业园区数": meta.get("parks_unmapped"),
+            "口径": "park_count 为城市内产业标签归属该行业的园区数；仅参与排名园区数计入各行业统计",
+        }
+
     if ranking:
         parks = [{
             "rank": c.get("rank"),
@@ -739,6 +801,7 @@ def bt_industry_map(keyword: str, top_n: int | None = None) -> dict:
         "行业章节": industry.get("section", ""),
         "产业集群": parks,
         "集聚统计": stats,
+        "园区数据": 园区数据,
         "城市排名来源": "cluster_counts.json" if ranking else "industry_keywords.json（前 5 个城市）",
         "说明": 说明,
         "建议": 建议,
@@ -937,9 +1000,10 @@ def bt_report(hs_code: str, country: str | None = None, region: str | None = Non
             "标签": labels,
             "目标国自华进口": [imp.get(x) for x in labels],
             "中国全球出口": [exp.get(x) for x in labels],
+            "数据截至": result.get("fetched_at", "") if has_curves else "",
         }}
         if not has_curves:
-            chart["双曲线图"] = {"标签": [], "目标国自华进口": [], "中国全球出口": []}
+            chart["双曲线图"] = {"标签": [], "目标国自华进口": [], "中国全球出口": [], "数据截至": ""}
             missing.append({"项目": "贸易双曲线（目标国自华进口与中国出口的季度趋势）",
                             "应先调用": "bt_trade_curves"})
 
@@ -1081,7 +1145,8 @@ def register_all_tools(mcp_instance) -> list:
     registered = []
     for fn in _BT_TOOLS:
         limits.apply_quota_doc(fn)
+        # 全部工具只读：向 MCP 客户端声明 readOnlyHint（不修改任何用户环境/外部数据）
         registered.append(
-            mcp_instance.tool()(
+            mcp_instance.tool(annotations=ToolAnnotations(readOnlyHint=True))(
                 _run_in_thread(limits.limit_tool(instrument_tool(fn), fn.__name__))))
     return registered

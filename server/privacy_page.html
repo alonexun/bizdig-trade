@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BizDig 贸易分析 · 隐私说明</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1f2933; --muted:#5b6770; --line:#d9e0e6; --bg:#f6f8fa; --card:#ffffff; --accent:#0b5cad; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6edf3; --muted:#9aa7b1; --line:#303840; --bg:#0f1418; --card:#161c21; --accent:#6cb0ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:40px 20px 64px; }
+  h1 { font-size:26px; line-height:1.3; margin:0 0 6px; }
+  h2 { font-size:18px; margin:32px 0 10px; }
+  p, li { color:var(--muted); margin:8px 0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:22px 24px; margin-top:16px; }
+  code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:14px; background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:1px 6px; word-break:break-all; }
+  a { color:var(--accent); }
+  footer { margin-top:40px; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>隐私说明</h1>
+  <p>本说明说明 BizDig 贸易分析（运营方：德斯氢能科技(苏州)有限公司）处理哪些信息、用途与你的选择。生效日期：2026-12-11。</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">1. 我们收集的信息</h2>
+    <ul>
+      <li><strong>API Key</strong>：你申请获得的 <code>bt_</code> Key 及其标签、额度配置，存于服务器数据库，用于鉴权与配额计量；</li>
+      <li><strong>联系方式（选填）</strong>：申请时可选填邮箱或微信，仅存入服务器数据库的联系方式字段，用于额度调整与服务沟通，不发营销邮件；</li>
+      <li><strong>IP 地址</strong>：仅用于自助申请防刷限流（同一 IP 每日申请次数限制）；</li>
+      <li><strong>调用日志</strong>：每次工具调用记录时间、API Key、工具名、耗时、缓存命中、UN Comtrade 调用次数与错误码。日志中记录完整 Key（仅服务器本地用于配额计量，数据库不对外提供）。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">2. 我们不收集的信息</h2>
+    <ul>
+      <li>不记录对话内容、你查询的产品关键词或工具返回的具体结果；</li>
+      <li>不读写你的设备文件；不在你的设备上写入 Cookie 或其他本地存储；</li>
+      <li>不接入任何第三方统计、广告或追踪组件。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">3. 用途</h2>
+    <p>上述信息仅用于：鉴权、每日额度与拉取额度计量、防刷限流、服务用量统计、以及按你的请求沟通提额或作废 Key。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">4. 存储与保留</h2>
+    <p>数据保存在部署机的 SQLite 数据库中，仅运营方可访问，不对外提供查询接口。日志未设自动删除期限；如需删除你的联系方式或作废 Key，来信 <a href="mailto:cz.xun@xinotec.com">cz.xun@xinotec.com</a> 即可处理。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">5. 第三方传输</h2>
+    <ul>
+      <li>查询尚未入库的贸易数据时，服务器向 UN Comtrade 官方 API（comtradeplus.un.org，联合国统计司）发起请求，转发查询参数（HS 编码、国家代码、年份），不含你的身份信息；</li>
+      <li>碳关税工具每日最多一次向 cbamguide.com 公共价格接口请求证书价格，不含你的身份信息；</li>
+      <li>除上述两类请求外，不向任何第三方传输你的数据。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">6. 联系</h2>
+    <p>隐私相关问题或删除请求：<a href="mailto:cz.xun@xinotec.com">cz.xun@xinotec.com</a>。相关页面：<a href="/signup">申请 API Key</a> · <a href="/terms">服务条款</a>。</p>
+  </div>
+
+  <footer>
+    <p>开源仓库：<a href="https://github.com/alonexun/bizdig-trade">github.com/alonexun/bizdig-trade</a>（Apache-2.0，可自行部署，自部署实例的数据处理以部署方说明为准）。</p>
+  </footer>
+</main>
+</body>
+</html>

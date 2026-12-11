@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BizDig 贸易分析 · 服务条款</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1f2933; --muted:#5b6770; --line:#d9e0e6; --bg:#f6f8fa; --card:#ffffff; --accent:#0b5cad; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6edf3; --muted:#9aa7b1; --line:#303840; --bg:#0f1418; --card:#161c21; --accent:#6cb0ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:40px 20px 64px; }
+  h1 { font-size:26px; line-height:1.3; margin:0 0 6px; }
+  h2 { font-size:18px; margin:32px 0 10px; }
+  p, li { color:var(--muted); margin:8px 0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:22px 24px; margin-top:16px; }
+  code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:14px; background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:1px 6px; word-break:break-all; }
+  a { color:var(--accent); }
+  footer { margin-top:40px; font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>服务条款</h1>
+  <p>BizDig 贸易分析（下称"本服务"）。生效日期：2026-12-11；更新后在本页面公布。</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">1. 运营主体</h2>
+    <p>本服务由 <strong>德斯氢能科技(苏州)有限公司</strong> 运营，联系邮箱 <a href="mailto:cz.xun@xinotec.com">cz.xun@xinotec.com</a>。</p>
+    <p>服务代码以 Apache-2.0 许可开源（<a href="https://github.com/alonexun/bizdig-trade">github.com/alonexun/bizdig-trade</a>），可自行部署并自定额度；本条款仅约束本公共实例（<code>https://des-hy.com/mcp</code>）。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">2. 服务内容</h2>
+    <p>本服务通过 MCP（Streamable HTTP）提供 9 个只读数据工具：HS 编码匹配、税则品名浏览、候选市场筛选、贸易趋势、双边进口额、产业集群排名、欧盟碳关税测算、出口市场报告、结论交叉验证。所有工具为确定性计算，不调用大模型、不写入或修改任何外部数据。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">3. 账号与额度</h2>
+    <p>每个 API Key 每日 20 次工具调用、3 次贸易数据拉取（已入库数据不限），UTC 0 点自动重置。API Key 仅在申请时显示一次，请自行妥善保管；泄露请来信作废。可来信申请调整额度。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">4. 数据来源与上游使用条款</h2>
+    <p>本服务聚合以下数据来源，数据本身遵循各自提供方的条款，代码许可不替代数据条款：</p>
+    <ul>
+      <li><strong>UN Comtrade（联合国统计司 UNSD）</strong>：贸易数据运行时经官方 API（comtradeplus.un.org）拉取并长期缓存后对外提供。本服务为免费的可视化与分析类应用，依据 UNSD《UN Comtrade 数据使用与再分发政策》（2014 年 2 月修订，刊于 UNSD《International Trade Statistics Newsletter》Number 31）享受再分发费豁免，并遵守其限制：单次查询规模不超过 UN Comtrade 自身、提供来源署名；如 UNSD 认定本服务超出该政策范围，将按要求停止再分发。许可协议见 <a href="https://comtradeplus.un.org/LicenseAgreement">comtradeplus.un.org/LicenseAgreement</a>。</li>
+      <li><strong>世界银行 WDI</strong>：宏观指标按 CC BY 4.0 使用并注明来源（© World Bank，worldbank.org）。</li>
+      <li><strong>中国《进出口税则》</strong>：8 位号列品名整理自国务院关税税则委员会公布的税则；10 位商品编号品名整理自 hsciq.com 公开编码页（前 8 位已与官方税则逐条核对）。税则每年更新一次。</li>
+      <li><strong>产业园区明细</strong>：运营方自行整理（4.5 万余条），仅含园区名称、级别、简介摘要与城市坐标，不含联系方式与入驻企业信息。</li>
+      <li><strong>欧盟 CBAM</strong>：覆盖清单与默认排放值整理自欧盟官方法规文件（每季度复核）；CBAM 证书价格经第三方接口 cbamguide.com 转发，以欧盟委员会官网公布值为准。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">5. 使用限制</h2>
+    <ul>
+      <li>不得批量抓取、绕过或规避每日额度限制；</li>
+      <li>不得转售原始数据或将其大规模再分发；下游使用同样须遵守上游数据提供方的条款；</li>
+      <li>不得将本服务用于违法违规用途。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">6. 免责声明</h2>
+    <p>本服务按"现状"提供，不作明示或默示的准确性、完整性或适用性保证。UN Comtrade 官方统计存在 12–18 个月的发布滞后且可能被上报国事后修订；碳关税测算为参考估算，不构成法律、税务或报关意见，实际申报以欧盟现行法规和进口商申报为准。运营方不对因使用本服务产生的损失承担责任，并在法律允许的最大范围内限制责任。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">7. 服务变更与终止</h2>
+    <p>运营方可变更、暂停或终止本服务或其部分功能；对违反本条款的 Key 可作废或限制。额度规则、数据来源如发生变化，在本页面与申请页公布。</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">8. 其他</h2>
+    <p>本条款适用中华人民共和国法律。争议首先友好协商解决。隐私处理见 <a href="/privacy">隐私说明</a>。</p>
+  </div>
+
+  <footer>
+    <p>相关页面：<a href="/signup">申请 API Key</a> · <a href="/privacy">隐私说明</a></p>
+    <p>服务联系：<a href="mailto:cz.xun@xinotec.com">cz.xun@xinotec.com</a></p>
+  </footer>
+</main>
+</body>
+</html>

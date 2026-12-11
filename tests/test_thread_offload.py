@@ -29,6 +29,7 @@ import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import ToolAnnotations
 from starlette.testclient import TestClient
 
 from metering import instrument, signup, store
@@ -181,19 +182,23 @@ def test_signup_issue_runs_off_event_loop(monkeypatch):
 # ── 3. 工具定义与包装前一致 ──
 
 def _direct_definition(fn) -> dict:
-    """把原函数直接注册到一个独立的 FastMCP 实例，得到 SDK 据其生成的工具定义。"""
+    """把原函数直接注册到一个独立的 FastMCP 实例，得到 SDK 据其生成的工具定义。
+
+    与正式注册一致声明 readOnlyHint 注解，使对比聚焦于名称、说明、参数 schema 等字段。
+    """
     reference = FastMCP("reference")
-    reference.tool()(fn)
+    reference.tool(annotations=ToolAnnotations(readOnlyHint=True))(fn)
     return anyio.run(reference.list_tools)[0].model_dump(mode="json")
 
 
 def test_tool_definitions_match_original_functions():
-    """已注册的 9 个工具与"直接注册原函数"的定义逐字段相同：名称、说明、参数 schema、输出 schema。"""
+    """已注册的 9 个工具与"直接注册原函数"的定义逐字段相同：名称、说明、参数 schema、只读注解。"""
     registered = {t.name: t.model_dump(mode="json") for t in anyio.run(mcp.list_tools)}
 
     assert set(registered) == {fn.__name__ for fn in reg._BT_TOOLS}
     for fn in reg._BT_TOOLS:
         assert registered[fn.__name__] == _direct_definition(fn), fn.__name__
+        assert registered[fn.__name__]["annotations"]["readOnlyHint"] is True
 
 
 def _sample_tool(keyword: str, top_n: int | None = None, region: str = "东南亚",

@@ -8,15 +8,16 @@ Deterministic MCP tool service for China export analysis / 外贸出口分析的
 
 **定位**：9 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**平台不调用大模型、也不做联网检索**；推理、分析结论、行业知识与联网信息收集由宿主 AI 承担。
 
-当前版本 **v1.2.1**（变更说明见下方「版本说明」）。
+当前版本 **v1.2.2**（变更说明见下方「版本说明」）。
 
 ```
 bizdig-trade/
-├── server/            # MCP Server（Streamable HTTP）+ 9 个 bt_ 工具注册
+├── server/            # MCP Server（Streamable HTTP）+ 9 个 bt_ 工具注册 + /signup /terms /privacy 公开页
 ├── tools/             # 确定性计算核心（Comtrade 客户端/贸易数据库/HS 匹配/市场筛选/碳关税/报告）
 ├── data/export/       # 本地数据字典（HS2022/宏观指标/产业集群/税则品名/园区排名/碳关税；内部数据，不随仓库分发）
 ├── data/cache/        # 每日配额计数与碳价日缓存（gitignore，仅存在于部署机）
 ├── skills/            # 3 份方法论 SKILL.md（供宿主 Agent 加载）
+├── docs/              # 公开文档（DATA_SOURCES.md：逐工具数据来源与统计口径）
 ├── metering/          # API Key 生成与提额、自助申请、用量统计、每日调用额度与拉取额度
 ├── connector/         # WorkBuddy Connector 市场发布包
 ├── connector-dsh/     # DeepSeek Harness 连接器描述符与提交说明
@@ -24,7 +25,27 @@ bizdig-trade/
 └── tests/             # pytest 测试套件（默认不发起任何真实外部请求；无数据字典时依赖数据的模块自动跳过）
 ```
 
-> **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用、3 次免费拉取）。
+> **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用、3 次免费拉取）。公共实例由**德斯氢能科技(苏州)有限公司**运营，[服务条款](https://des-hy.com/terms)与[隐私说明](https://des-hy.com/privacy)适用；逐工具的数据来源与统计口径见 [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)。
+
+### 版本说明（v1.2.2）
+
+**机器可读的数据溯源字段（对应连接器目录核验要求）**
+
+- `bt_trade_curves` / `bt_bilateral` 返回新增 `unit`（金额单位，一律 USD）、`data_as_of`（库内该数据最近一次核对的 UTC 时间）、`source`（原始来源归属 UN Comtrade）；数据不可得时金额为 `null`（不再是 0，避免"进口额为零"误读）。
+- `bt_market_screen`：未入库市场的进口规模为 `null`；字典外国家的 GDP 为平台内置估算值，条目带 `gdp_is_estimate=true` 并在说明中注明数量。
+- `bt_industry_map` 返回"园区数据"块（构建日期 / 园区总数 / 参与排名园区数 / 未归属园区数）：排名仅计入产业标签可归属行业的园区（9,354 个），标签为"其他/空"的园区不参与，避免把覆盖率误读为全量统计。
+- `bt_hs_match` / `bt_hs_browse` 返回"税则数据截至"（税则字典构建日期）；`bt_report` 双曲线图数据附"数据截至"。
+- 增长率不可比时不再记 100%：`_calc_growth_rate` 在样本不足 4 季或上期合计为 0 时返回 `null`，生命周期判定随之如实标 `unknown`。
+
+**只读声明与合规页面**
+
+- 全部 9 个工具向 MCP 客户端声明 `readOnlyHint=true`（不声明 destructive），宿主与验收器可据此识别只读工具。
+- 公共实例新增公开静态页 `/terms`（服务条款：运营主体、数据来源与上游使用条款、使用限制、免责声明）与 `/privacy`（隐私说明：收集内容、用途、存储、第三方传输），申请页页脚已加链接。
+
+**文档与描述符**
+
+- 新增 [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)：逐工具的数据来源、统计口径、时间范围、单位与缺失值处理。
+- UN Comtrade 数据再分发依据 UNSD《Policy on Use and Re-dissemination of UN Comtrade Data》（2014 年 2 月修订）：免费的可视化与分析类应用免再分发费，免费数据提取类应用在单次查询上限不超过 UN Comtrade 自身的前提下允许再分发；本服务为免费分析类应用并提供来源署名（详见「License & Data Attribution」）。
 
 ### 版本说明（v1.2.1）
 
@@ -194,7 +215,8 @@ python -m tools.build_cbam_data         # 碳关税来源文件 → cbam_codes.j
 - 本服务仅访问**部署机上的本地数据文件**、**UN Comtrade 公共 API**（comtradeapi.un.org，仅在查询的数据尚未入库时拉取）以及**碳证书价格接口**（`bt_cbam` 使用，每天最多请求一次）；平台不调用大模型，不做联网检索；
 - 不读写用户本地文件，不访问其他任何网络资源；
 - `X-API-Key` 仅用于服务端请求鉴权与**额度计量**（每 Key 每日默认 20 次工具调用；查询未入库的贸易数据时另计拉取额度，默认每日 3 次）；
-- 服务端在 SQLite 中记录调用日志（key 后 6 位、工具名、耗时、缓存命中、Comtrade 消耗），仅用于配额管理与用量统计，不含对话内容。
+- 服务端在 SQLite 中记录调用日志（时间、key、工具名、耗时、缓存命中、Comtrade 消耗、错误码），仅用于配额管理与用量统计，不含对话内容、查询关键词或返回结果；日志不对外提供；
+- 收集与处理详情见公共实例的[隐私说明](https://des-hy.com/privacy)（自部署实例以部署方说明为准）；
 
 ---
 
@@ -324,6 +346,11 @@ Linux 服务器部署（systemd + nginx + HTTPS）参见 [deploy/DEPLOY.md](depl
 
 第三方数据归属（数据本身遵循各自提供方的条款，不随本仓库的代码许可证重新授权）：
 
+- 双边贸易数据运行时经 **UN Comtrade Plus API**（comtradeplus.un.org，联合国统计司）获取，使用时请遵守 [UN Comtrade License Agreement](https://comtradeplus.un.org/LicenseAgreement)。再分发依据：UNSD《Policy on Use and Re-dissemination of UN Comtrade Data》（2014 年 2 月修订，刊于 UNSD International Trade Statistics Newsletter [Number 31](https://unstats.un.org/unsd/trade/ITSB-newsletter%20MarJun2014v3.pdf)）——免费的可视化与分析类应用豁免再分发费；免费的数据提取类应用在单次查询上限不超过 UN Comtrade 自身的前提下允许再分发。本服务为免费分析类应用（免费额度、限速、来源署名），如 UNSD 认定超出该政策范围，将按要求停止再分发；
 - 宏观指标（GDP/人均 GDP/增长率）编译自世界银行 **World Development Indicators (WDI)**，数据文件按 **CC BY 4.0** 使用（© World Bank，worldbank.org）；
-- 双边贸易数据运行时经 **UN Comtrade Plus API**（comtradeplus.un.org，联合国统计司）获取，使用时请遵守 UN Comtrade 使用条款；
-- HS2022 编码字典、行业关键词与产业集群数据由本项目维护。
+- 中国《进出口税则》整理自国务院关税税则委员会公布税则；10 位商品编号品名整理自 hsciq.com 公开编码页（前 8 位已与官方税则逐条核对）；
+- 产业园区明细由运营方自行整理（仅名称/级别/简介摘要/坐标，不含联系方式）；
+- CBAM 覆盖清单与默认值整理自欧盟官方法规文件（逐条核对记录见内部 `data/cbam_sources/sources.json`）；证书价格经 cbamguide.com 第三方接口转发，以欧盟委员会官网公布值为准；
+- HS2022 编码字典、行业关键词与产业集群映射由本项目维护。
+
+逐工具的口径细节见 [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)。公共实例的服务条款见 <https://des-hy.com/terms>。

@@ -218,6 +218,18 @@ def test_only_signup_path_is_public(client):
     assert client.get("/signup/").status_code == 401     # 仅精确路径豁免
 
 
+def test_terms_and_privacy_pages_public(client):
+    """/terms 与 /privacy 为公开静态页：免鉴权可访问，含运营主体与联系邮箱。"""
+    terms = client.get("/terms")
+    privacy = client.get("/privacy")
+    assert terms.status_code == 200 and privacy.status_code == 200
+    assert "德斯氢能科技(苏州)有限公司" in terms.text
+    assert "cz.xun@xinotec.com" in terms.text
+    assert "UN Comtrade" in terms.text                      # 数据来源与上游条款
+    assert "cz.xun@xinotec.com" in privacy.text
+    assert "不记录对话内容" in privacy.text or "不记录" in privacy.text
+
+
 # ── 6. 真实 HTTP 端到端 ──
 
 def _tcp_ok(host: str, port: int, timeout: float = 1.0) -> bool:

@@ -559,7 +559,7 @@ def test_bilateral_all_requests_failed_is_not_reported_as_no_data(monkeypatch):
     calls = _fake_comtrade(monkeypatch, lambda params: (500, []))
     r = call_tool("bt_bilateral", {"hs_code": HS, "country": CC})
     assert r["degraded"] is True and r["data_source"] == "unavailable"
-    assert r["目标国自华进口额_usd"] == 0
+    assert r["目标国自华进口额_usd"] is None
     assert r["request_failures"] == len(calls) == len(ANNUAL_YEARS)
     assert "请求失败" in r["说明"] and "再消耗 1 次拉取额度" in r["说明"]
     assert "无该产品数据" not in r["说明"]

@@ -366,10 +366,12 @@ def test_growth_rate_half():
 
 
 def test_growth_rate_insufficient():
-    """<4 季度返回 0.0。"""
+    """<4 季度或上期合计为 0：增长率不可得，返回 None（不编造数值）。"""
     from tools.export_compute import _calc_growth_rate
-    assert _calc_growth_rate([100, 200, 300]) == 0.0
-    assert _calc_growth_rate([]) == 0.0
+    assert _calc_growth_rate([100, 200, 300]) is None
+    assert _calc_growth_rate([]) is None
+    # 上 4 季合计为 0：数学上不可比，不再记为 100%
+    assert _calc_growth_rate([0, 0, 0, 0, 10, 20, 30, 40]) is None
 
 
 def test_growth_sufficient_flag():

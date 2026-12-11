@@ -11,8 +11,9 @@
              免费额度: 每 API Key 每日工具调用上限（BIZDIG_DAILY_LIMIT_PER_KEY，
              默认 20，<=0 不限），超限返回 degraded 降级结果，详见 metering/limits.py；
              所有调用记 metering.call_log（观测 + 配额依据）。
-    - 公开路径: /signup（GET 申请页 / POST 自助签发 Key）不要求 X-API-Key，
-               由 metering/signup.py 做开关与防刷；其余路径鉴权规则不变。
+    - 公开路径: /signup（GET 申请页 / POST 自助签发 Key）与 /terms、/privacy（服务条款、
+               隐私说明静态页）不要求 X-API-Key，由 metering/signup.py 对 /signup 做开关与防刷；
+               其余路径鉴权规则不变。
 
 运行:
     python server/main.py            # 或
@@ -44,6 +45,8 @@ from server.tools_register import register_all_tools  # noqa: E402
 from tools import comtrade_client, trade_store  # noqa: E402
 
 _SIGNUP_PAGE = Path(__file__).resolve().parent / "signup_page.html"
+_TERMS_PAGE = Path(__file__).resolve().parent / "terms_page.html"
+_PRIVACY_PAGE = Path(__file__).resolve().parent / "privacy_page.html"
 _SIGNUP_BODY_MAX = 4096
 _BLOCK_OPEN = re.compile(r"<!--BEGIN_OPEN-->.*?<!--END_OPEN-->", re.S)
 _BLOCK_CLOSED = re.compile(r"<!--BEGIN_CLOSED-->.*?<!--END_CLOSED-->", re.S)
@@ -65,7 +68,8 @@ class ApiKeyMiddleware:
     """
 
     HEADER_NAME = b"x-api-key"
-    PUBLIC_PATHS = frozenset({"/signup"})
+    # /terms 与 /privacy 为公开静态页面，无需鉴权
+    PUBLIC_PATHS = frozenset({"/signup", "/terms", "/privacy"})
 
     def __init__(self, app):
         self.app = app
@@ -169,6 +173,17 @@ async def signup_endpoint(request: Request) -> Response:
     # 签发要读写 SQLite，放到工作线程执行，避免阻塞事件循环（与工具层同理）
     status, payload = await run_in_threadpool(signup.issue, bytes(body), request.headers, peer)
     return JSONResponse(payload, status_code=status)
+
+@mcp.custom_route("/terms", methods=["GET"], include_in_schema=False)
+async def terms_endpoint(request: Request) -> Response:
+    """公开静态页：服务条款（运营主体 / 数据来源与上游条款 / 使用限制 / 免责声明）。"""
+    return HTMLResponse(_TERMS_PAGE.read_text(encoding="utf-8"))
+
+
+@mcp.custom_route("/privacy", methods=["GET"], include_in_schema=False)
+async def privacy_endpoint(request: Request) -> Response:
+    """公开静态页：隐私说明（收集内容 / 用途 / 存储 / 第三方传输）。"""
+    return HTMLResponse(_PRIVACY_PAGE.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     # v1.2.0 起贸易数据按时期存入 data/trade_cache.sqlite；首次启动时把旧版 JSON 拉取

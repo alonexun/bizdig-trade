@@ -1,0 +1,355 @@
+{
+  "_note": "BizDig Trade v1.2.2 tools/list 公开定义。description 为注入额度说明后的完整工具描述。",
+  "server": "https://des-hy.com/mcp (Streamable HTTP, X-API-Key)",
+  "generated_at": "2026-12-11",
+  "tools": [
+    {
+      "name": "bt_report",
+      "description": "出口市场报告：把已入库的贸易数据、碳关税结果、关键指标和产业集群排名汇成一份报告。\n\n    参数:\n        hs_code: HS 编码（如 \"850760\"）。\n        country: 可选，目标国 ISO alpha-2 代码（如 \"DE\"）。传入时生成**单市场报告**。\n        region: 可选区域（中文名如\"东南亚\"或区域代码）。不传 country 时生成**多市场对比报告**。\n        top_n: 可选，产业集群排名返回前 N 名（不传则返回完整排名）。\n\n    返回示例（单市场）:\n        {\"报告类型\": \"单市场\", \"hs_code\": \"850760\", \"国家代码\": \"DE\",\n         \"图表数据\": {\"双曲线图\": {\"标签\": [\"2024Q1\", ...],\n                               \"目标国自华进口\": [...], \"中国全球出口\": [...]}},\n         \"双边贸易额\": {\"目标国自华进口额_usd\": ..., \"年度\": \"2025\"},\n         \"碳关税\": {\"适用\": true, \"风险等级\": \"中\", ...},\n         \"关键指标\": [{\"指标\": \"进口增长率\", \"数值\": 0.12, \"说明\": \"...\"}],\n         \"产业集群排名\": [{\"rank\": 1, \"city\": \"深圳\", \"park_count\": 41, ...}],\n         \"缺失数据\": [{\"项目\": \"...\", \"应先调用\": \"bt_bilateral\"}],\n         \"html_report\": \"<!DOCTYPE html>...\", \"data_source\": \"cache\", \"degraded\": false}\n\n    说明:\n        - 本工具**只读取平台已入库的数据**：不触发任何拉取、不消耗拉取额度、不调用 UN Comtrade。\n        - 缺少的数据列在\"缺失数据\"里，并给出应先调用的工具（bt_trade_curves /\n          bt_bilateral / bt_industry_map / bt_market_screen），补齐后再重新生成。\n        - 关键指标（进口增长率、中国出口增长率、生命周期阶段、中国份额、双边额、\n          碳关税成本、集群规模）是\"关键成功要素\"的依据：平台不调用大模型撰写结论，\n          由宿主 agent 依据这些指标撰写，并写明每条结论引用了哪些指标。\n        - html_report 为单文件 HTML（内联 SVG 图表与字段表，不依赖外网脚本和样式），\n          可直接保存为 .html 文件后打开；其中的数值与\"图表数据\"完全一致。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "country": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Country"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Region"
+          },
+          "top_n": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Top N"
+          }
+        },
+        "required": [
+          "hs_code"
+        ],
+        "title": "bt_reportArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_cbam",
+      "description": "欧盟碳关税（CBAM）测算：判断产品是否被覆盖，并计算碳关税成本。\n\n    参数:\n        hs_code: HS 编码（2/4/6 位，如 \"7211\"、\"7208\"），按 CN 编码最长前缀匹配覆盖清单。\n        country: 目标国 ISO alpha-2 代码（如 \"DE\"、\"FR\"、\"US\"）。\n        weight_tons: 可选，出口重量（吨）。传入后计算总成本。\n        actual_intensity: 可选，产品实际排放强度（吨 CO2/吨产品）。传入后按实际值计算。\n\n    返回示例:\n        {\"hs_code\": \"7211\", \"国家代码\": \"DE\", \"适用\": true,\n         \"品类\": \"钢铁\", \"匹配编码\": \"7211\",\n         \"默认排放值\": {\"direct\": 1.2, \"indirect\": 0.3, \"unit\": \"tCO2/t\"},\n         \"排放值来源\": \"默认值\", \"碳价\": {\"price_eur_per_t\": 65.0, \"date\": \"2026-12-01\"},\n         \"每吨成本区间_eur\": [78.0, 97.5], \"风险等级\": \"中\",\n         \"政策版本\": \"2026Q4\", \"下次复核时间\": \"2027-01-01\",\n         \"degraded\": false, \"说明\": \"...\"}\n\n    说明:\n        - 目标国不在欧盟，或产品不在覆盖清单内 → 适用=false、风险等级=\"不适用\"，并给出原因。\n        - 碳证书价格每天更新一次；价格接口不可用时使用最近一次成功获取的价格并标明已过期。\n        - 未传实际排放值时使用默认排放值（排放值来源=\"默认值\"）：默认值按出口国（中国）取自\n          欧盟委员会现行默认值表并含加成。传入实际排放强度后按实际值计算（排放值来源=\"实际值\"）。\n        - 每吨成本已扣除欧盟免费配额调整（\"免费配额调整\"块给出所用的年份、调整系数、基准值、\n          每吨扣减量与调整前成本）：计费排放强度 = max(0, 排放强度 − 调整系数 × 修正系数 × 基准值）。\n          仍**未扣除已在出口国支付的碳价**，该项需由进口商举证；风险等级按调整前的排放强度评定。\n        - 政策版本与下次复核时间随季度复核更新。\n        - 地缘与政策背景（各国对华贸易政策、其他国家的碳机制）由宿主 agent 联网检索并标注来源；\n          涉及欧盟碳关税的成本结论以本工具结果为准。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "country": {
+            "title": "Country",
+            "type": "string"
+          },
+          "weight_tons": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Weight Tons"
+          },
+          "actual_intensity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Actual Intensity"
+          }
+        },
+        "required": [
+          "hs_code",
+          "country"
+        ],
+        "title": "bt_cbamArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_hs_match",
+      "description": "HS 编码匹配：中文/英文产品关键词 → HS 编码列表（字面 / 税则 / 语义三通道匹配）。\n\n    参数:\n        keyword: 产品关键词。支持中文（如\"锂电池\"、\"燃料电池\"）、英文（如\n                 \"lithium battery\"），或直接输入 4/6 位 HS 编码（如\n                 \"8507\"、\"850760\"）。\n\n    返回示例:\n        {\"关键词\": \"锂电池\", \"匹配数量\": 3, \"匹配结果\": [\n             {\"hs_code\": \"850760\", \"描述\": \"Lithium-ion accumulators\",\n              \"税则品名\": \"铅酸蓄电池…；锂离子蓄电池\", \"章节\": \"第X类 机电设备\",\n              \"置信度\": 0.75, \"置信等级\": \"高\", \"匹配通道\": \"税则\",\n              \"匹配依据\": \"10位商品编号品名：锂离子蓄电池\", \"匹配得分\": 15}],\n         \"建议\": []}\n\n    说明:\n        - 匹配通道 \"字面\" = 输入中显式包含 HS 编码；\"税则\" = 关键词命中中国\n          《进出口税则》的中文品名（税则号列品名或 10 位海关商品编号品名）；\n          \"语义\" = 关键词词义匹配（中文经内置词表映射为英文检索词后子串匹配）。\n        - 置信度 = min(0.99, 匹配得分/20)，纯确定性打分；置信等级：\n          >=0.75 高 / >=0.5 中 / 其余 低。\n        - 无匹配时不报错：匹配结果为空列表，并在\"建议\"中给出改写建议。\n        - 关键词无效（规范化后为空）或超过 30 个字符（只按前 30 个字符匹配）时，\n          返回中附\"说明\"给出提示；正常关键词的返回不含该字段。\n        - 仍无法确定时，调用 bt_hs_browse 按章节逐层查看税则品名。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "keyword": {
+            "title": "Keyword",
+            "type": "string"
+          }
+        },
+        "required": [
+          "keyword"
+        ],
+        "title": "bt_hs_matchArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_hs_browse",
+      "description": "按层级浏览中国《进出口税则》中文品名，用于关键词未命中时由 Agent 逐层比对。\n\n    参数:\n        chapter: 章节标识，2 位章节码（如 \"85\"）或中文（如 \"第八十五章\"）。\n                 为空时返回全部章节列表。\n        heading: 可选，4 位品目号（如 \"8507\"）。不传时返回该章全部品目；\n                 传入时返回该品目下各 HS6 子目的税则号列品名与 10 位商品编号品名。\n\n    返回示例:\n        {\"章节\": \"85\", \"章名\": \"第八十五章 电机、电气设备…\", \"品目\": \"8507\",\n         \"品名\": \"蓄电池，包括隔板…：\", \"子目列表\": [\n             {\"hs_code\": \"850760\", \"品目条文\": \"蓄电池，包括隔板…：\",\n              \"税则号列品名\": [\"锂离子蓄电池\"], \"10位商品编号品名\": {\"8507600010\": \"锂离子蓄电池\"}}],\n         \"说明\": \"选定后把 hs_code 传给其他工具；拿不准时把品名展示给用户确认\"}\n\n    说明:\n        - 典型用法：先不传参取章节列表 → 传 chapter 取品目列表 → 再传 heading\n          取子目列表，逐层缩小范围，最后把选定的 hs_code 传给其他 bt_ 工具。\n        - \"税则数据截至\"为税则字典的构建日期（《中华人民共和国进出口税则》每年更新一次）。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "chapter": {
+            "default": "",
+            "title": "Chapter",
+            "type": "string"
+          },
+          "heading": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Heading"
+          }
+        },
+        "title": "bt_hs_browseArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_market_screen",
+      "description": "候选市场筛选：基于 WDI 宏观指标（GDP / 人均 GDP / 增长率）预筛选目标出口市场。\n\n    参数:\n        hs_code: 4/6 位 HS 编码（如 \"850760\"），用于关联本地缓存中的\n                 目标国进口规模与生命周期阶段。\n        region:  可选区域，支持中文名（\"东南亚\"）或区域代码\n                 （\"southeast_asia\"）。为 None 时筛选全部市场。\n        min_gdp: 可选最低 GDP 门槛（美元），如 1e12。为 None 时不过滤。\n\n    返回示例:\n        {\"hs_code\": \"850760\", \"市场数量\": 3, \"市场列表\": [\n             {\"国家代码\": \"VN\", \"国家\": \"越南\", \"GDP_usd\": 4.3e11,\n              \"人均GDP_usd\": 4300.0, \"GDP增长率_pct\": 5.0,\n              \"进口规模_usd\": null, \"生命周期阶段\": \"unknown\", \"评分\": 0.41}],\n         \"说明\": \"区域=东南亚（10 国）\"}\n\n    说明:\n        - 评分（0-1，确定性公式）= 0.6*min(GDP/5万亿美元, 1)\n          + 0.4*min(max(GDP增长率%,0)/5, 1)，按评分降序排列。\n        - 进口规模取自本地缓存（UN Comtrade 拉取历史），尚未入库时为 null（不是 0）。\n        - GDP 等宏观指标来自世界银行 WDI（data_as_of 以字典版本为准）；个别字典外国家\n          的 GDP 为平台内置估算值，条目会带 gdp_is_estimate=true 标记。\n        - 区域不存在或筛选条件过严时返回空市场列表与中文说明，不报错。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "region": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Region"
+          },
+          "min_gdp": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Min Gdp"
+          }
+        },
+        "required": [
+          "hs_code"
+        ],
+        "title": "bt_market_screenArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_trade_curves",
+      "description": "贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、年化增长率（CAGR）与生命周期阶段。\n\n    参数:\n        hs_code: 4/6 位 HS 编码，如 \"850760\"（也可写 \"8507.60\"，空格和点会被去掉）。\n        country: 目标国 ISO 3166-1 alpha-2 代码，如 \"JP\"、\"US\"、\"VN\"。\n\n    返回示例:\n        {\"hs_code\": \"854330\", \"国家代码\": \"JP\",\n         \"进口季度数据\": [7223006.03, ...], \"进口季度标签\": [\"2024Q1\", ...],\n         \"中国出口季度数据\": [...], \"CAGR\": -0.12,\n         \"lifecycle_stage\": \"declining\", \"data_source\": \"cache\",\n         \"used_hs_code\": \"854330\",\n         \"unit\": \"USD\", \"data_as_of\": \"2026-12-05T12:47:26+00:00\",\n         \"source\": \"UN Comtrade Plus API（comtradeplus.un.org，联合国统计司 UNSD）\",\n         \"degraded\": false, \"说明\": \"数据来自平台已入库的贸易数据（0 次 API 调用，不消耗拉取额度）\"}\n\n    说明:\n        - 贸易数据按时期长期入库：所需时期都已入库时直接读库（data_source=\"cache\"，\n          0 次 API 调用、不消耗拉取额度）；只拉取尚未入库的时期，以及超过 7 天未核对\n          的最近两个时期（data_source=\"comtrade\"，消耗该 API Key 1 次拉取额度）。\n        - hs_code 去掉空格和点后必须是 4 到 10 位数字，country 必须是已支持的 ISO alpha-2\n          代码；不合法时返回 degraded=true 与原因，不消耗拉取额度。\n        - 候选年份内的各时期都已核对过（包括核对后确无数据的时期，核对结果 7 天内有效）\n          时不拉取：返回 degraded=true、说明\"候选年份内无该产品数据\"，不消耗拉取额度。\n        - 拉取额度用完时：已有入库数据则返回并标明 incomplete=true（数据未重新核对）；\n          没有数据则返回 degraded=true、说明与联系方式。\n        - 拉取中有请求失败时（已扣除的拉取额度不退还）：已有数据则返回并标明\n          incomplete=true 与 request_failures（失败请求的个数）；没有数据则返回\n          degraded=true 并说明是请求失败。稍后重试只补拉缺失的时期，并再消耗 1 次拉取额度。\n        - 库内没有 6 位编码的数据、改用 4 位（或 2 位）编码的数据时，used_hs_code 给出\n          实际使用的编码，并在\"说明\"中注明。\n        - CAGR 为进口季度序列的年化增长率（近4季和 vs 上4季和，YoY 口径），\n          有效季度不足 8 期或上 4 季合计为 0 时为 null（不编造增长率）。\n        - 金额单位一律为美元（unit=USD）；data_as_of 为库内该数据最近一次核对的 UTC 时间；\n          source 为原始数据来源归属（UN Comtrade，无论缓存还是实时拉取）。\n        - lifecycle_stage: growing（需求扩张）/ stable / declining / unknown。\n        - 未配置 COMTRADE_API_KEY、触发每日配额软限（450 次）、响应超过等待上限时\n          返回 degraded=true 与中文说明，不抛异常；拉取在后台继续，稍后重试即可读库。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "country": {
+            "title": "Country",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hs_code",
+          "country"
+        ],
+        "title": "bt_trade_curvesArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_bilateral",
+      "description": "双边贸易额：目标国自华年度进口额（镜像数据，比中国自报出口更完整可靠）。\n\n    参数:\n        hs_code: 4/6 位 HS 编码，如 \"850760\"（也可写 \"8507.60\"，空格和点会被去掉）。\n        country: 目标国 ISO 3166-1 alpha-2 代码，如 \"VN\"、\"US\"。\n\n    返回示例:\n        {\"hs_code\": \"850760\", \"国家代码\": \"VN\",\n         \"目标国自华进口额_usd\": 23980184.0, \"年度\": \"2023\",\n         \"数据口径\": \"目标国报告自华进口（mirror...）\",\n         \"data_source\": \"cache\", \"used_hs_code\": \"850760\", \"degraded\": false,\n         \"unit\": \"USD\", \"data_as_of\": \"2026-12-01T08:00:00+00:00\",\n         \"source\": \"UN Comtrade Plus API（comtradeplus.un.org，联合国统计司 UNSD）\", \"说明\": \"...\"}\n\n    说明:\n        - 年度数据自动按年份候选链回退（默认去年起向前 4 年），避开\n          UN Comtrade 年度数据 12-18 个月的发布滞后。\n        - 金额单位为美元（unit=USD）；data_as_of 为库内该年份最近一次核对的 UTC 时间；\n          无数据时\"目标国自华进口额_usd\"为 null（不是 0，0 会被误读为\"进口额为零\"）。\n        - 结果按年份长期入库：已入库时直接读库（data_source=\"cache\"，不消耗拉取额度）；\n          需要拉取缺失年份时消耗该 API Key 1 次拉取额度（data_source=\"comtrade\"）。\n        - hs_code 去掉空格和点后必须是 4 到 10 位数字，country 必须是已支持的 ISO alpha-2\n          代码；不合法时返回 degraded=true 与原因，不消耗拉取额度。\n        - 候选年份都已核对过（包括核对后确无数据的年份，核对结果 7 天内有效）时不拉取：\n          返回 degraded=true、说明\"候选链内无该产品数据\"，不消耗拉取额度。\n        - 拉取中有请求失败时（已扣除的拉取额度不退还）：已有数据则返回并标明\n          incomplete=true 与 request_failures（失败请求的个数）；没有数据则返回\n          degraded=true 并说明是请求失败。稍后重试只补拉缺失的年份，并再消耗 1 次拉取额度。\n        - 拉取额度用完、未配置 COMTRADE_API_KEY、触发配额软限（450 次/日）或候选年份链\n          内无数据时返回 degraded=true 与中文说明，不抛异常。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "country": {
+            "title": "Country",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hs_code",
+          "country"
+        ],
+        "title": "bt_bilateralArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_industry_map",
+      "description": "产业集群匹配：产品关键词 → 行业分类 + 该行业各城市的完整园区数排名。\n\n    参数:\n        keyword: 产品关键词（如 \"锂电池\"、\"光伏\"），也可传 HS 编码。\n        top_n: 可选，只返回排名前 N 名的城市；不传则返回完整排名。\n\n    返回示例:\n        {\"关键词\": \"锂电池\", \"HS匹配数量\": 5,\n         \"主要行业\": \"电气机械和器材制造业\", \"行业章节\": \"XVI\",\n         \"产业集群\": [{\"rank\": 1, \"cluster_city\": \"深圳\", \"cluster_province\": \"广东\",\n                      \"park_count\": 41, \"city_lon\": 114.06, \"city_lat\": 22.54,\n                      \"主要园区\": [{\"name\": \"...\", \"level\": \"国家级\", \"intro\": \"...\"}],\n                      \"industry\": \"...\", \"confidence\": \"high\"}],\n         \"集聚统计\": {\"total_parks\": 123, \"total_clusters\": 5,\n                      \"top_province\": \"广东\", \"top_city\": \"深圳\"},\n         \"建议\": []}\n\n    说明:\n        - 排名来自园区明细汇总的\"城市 × 行业\"园区数字典（cluster_counts.json），\n          按园区数降序；数据源为产业园明细，共四万余个园区。\n        - \"主要园区\"只附在排名前 10 的城市上（名称、级别、简介摘要），其余城市为空列表；\n          需要更少城市时用 top_n 限定。\n        - 平台数据只含园区名称、级别、简介与城市坐标，**不含入驻企业和园区产品**：\n          这些信息需要宿主 agent 在取得园区名称后自行联网检索，并逐条标注来源链接与日期。\n        - 园区联系人姓名、电话等个人信息不通过工具返回。\n        - 字典缺失时回退为每行业前 5 个城市，并在\"说明\"中提示需要同步字典；\n          未识别出行业时返回\"未知\"行业 + 全国兜底集群与建议。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "keyword": {
+            "title": "Keyword",
+            "type": "string"
+          },
+          "top_n": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Top N"
+          }
+        },
+        "required": [
+          "keyword"
+        ],
+        "title": "bt_industry_mapArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "bt_validate",
+      "description": "结果交叉验证：对 Agent 生成的分析指标做本地交叉验证并输出综合置信度评分。\n\n    参数:\n        hs_code: HS 编码（如 \"850760\"），用于定位本地产业集群做比对。\n        country: 目标国 ISO alpha-2 代码（如 \"JP\"），用于检查本地贸易缓存覆盖。\n        metrics: 待验证指标字典，支持字段（均可选）：\n                 - industry_clusters: [{\"city\": \"...\"}] Agent 给出的产业集群城市\n                 - merchants: [{\"name\": \"...\"}] Agent 给出的商家列表\n\n    返回示例:\n        {\"hs_code\": \"850760\", \"国家代码\": \"JP\", \"匹配行业\": \"电气机械和器材制造业\",\n         \"交叉验证\": {\"match_count\": 1, \"total_ai\": 2, \"total_local\": 5,\n                      \"validation\": \"ok\"},\n         \"商家验证\": {\"valid_count\": 2, \"total\": 2, \"flags\": []},\n         \"综合置信度\": {\"score\": 0.85, \"level\": \"high\"},\n         \"本地集群统计\": {\"total_parks\": 123, ...},\n         \"目标国贸易缓存命中\": true, \"说明\": \"...\"}\n\n    说明:\n        - 交叉验证 = Agent 集群城市 vs 本地产业集群城市（命中数与判定）。\n        - 综合置信度 0-1：>=0.8 high / >=0.5 medium / 其余 low，\n          由本地数据覆盖、交叉验证命中率、商家有效率加权得出（确定性）。\n\n【免费额度】每个 API Key 每日 20 次工具调用（默认额度，可由服务方按 Key 调整）；超出后当日返回降级结果（degraded=true），UTC 0 点自动重置。首次调用会在返回的 quota.notice 中再次提示。\n【拉取额度】读取已入库数据不消耗拉取额度；需要向 UN Comtrade 拉取尚未入库的数据时，每次消耗该 API Key 1 次拉取额度（每日 3 次，可由服务方按 Key 调整）。",
+      "annotations": {
+        "title": null,
+        "readOnlyHint": true,
+        "destructiveHint": null,
+        "idempotentHint": null,
+        "openWorldHint": null
+      },
+      "inputSchema": {
+        "properties": {
+          "hs_code": {
+            "title": "Hs Code",
+            "type": "string"
+          },
+          "country": {
+            "title": "Country",
+            "type": "string"
+          },
+          "metrics": {
+            "additionalProperties": true,
+            "title": "Metrics",
+            "type": "object"
+          }
+        },
+        "required": [
+          "hs_code",
+          "country",
+          "metrics"
+        ],
+        "title": "bt_validateArguments",
+        "type": "object"
+      }
+    }
+  ]
+}
