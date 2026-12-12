@@ -409,8 +409,9 @@ def test_bt_trade_curves_comtrade_fetch(monkeypatch):
     assert r["data_source"] == "comtrade"
     assert r["degraded"] is False
     assert len(r["进口季度数据"]) == 8
-    # CAGR = (近4季和-上4季和)/上4季和 = (860-460)/460
-    assert abs(r["CAGR"] - round((860 - 460) / 460, 4)) < 1e-9
+    # yoy_growth_rate = (近4季和-上4季和)/上4季和 = (860-460)/460（滚动 4 季同比，非 CAGR）
+    assert abs(r["yoy_growth_rate"] - round((860 - 460) / 460, 4)) < 1e-9
+    assert "CAGR" not in r
     assert r["lifecycle_stage"] == "growing"
     # 机器可读的数据日期/单位/来源（评审要求：不能让示例或估计值冒充实际统计结果）
     assert r["unit"] == "USD"
@@ -435,7 +436,7 @@ def test_bt_trade_curves_soft_limit_degraded(monkeypatch):
     assert r["data_source"] == "unavailable"
     assert r["degraded"] is True
     assert "配额" in r["说明"]
-    assert r["CAGR"] is None
+    assert r["yoy_growth_rate"] is None
 
 
 def test_bt_trade_curves_quota_exhausted_exception(monkeypatch):

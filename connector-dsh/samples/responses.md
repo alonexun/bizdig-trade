@@ -1,7 +1,8 @@
 # BizDig Trade 工具响应样例（脱敏）
 
-生成于 2026-12-11，服务版本 v1.2.2。样例为真实返回（无个人数据、无凭据），
-覆盖正常返回与降级返回；金额单位 USD，`data_as_of` 为数据最近核对时间（UTC）。
+生成于 2026-12-12，服务版本 v1.2.3。样例为真实返回（无个人数据、无凭据），
+覆盖正常返回与降级返回；金额单位 USD，`data_as_of` 为数据最近核对时间（UTC），
+`yoy_growth_rate` 为滚动 4 季同比（非复利年化 CAGR）。
 逐工具的数据来源与统计口径见仓库 `docs/DATA_SOURCES.md`。
 
 ## bt_hs_match
@@ -704,7 +705,7 @@
 
 ## bt_industry_map
 
-条件：关键词：锂电池，top_n=2（附园区数据覆盖块）
+条件：关键词：锂电池，top_n=2（附园区数据精确账目块）
 
 ```json
 {
@@ -799,7 +800,9 @@
     "园区总数": 45524,
     "参与排名园区数": 9354,
     "未归属行业园区数": 36167,
-    "口径": "park_count 为城市内产业标签归属该行业的园区数；仅参与排名园区数计入各行业统计"
+    "无城市归属行数": 2,
+    "名称含联系方式已丢弃行数": 1,
+    "口径": "园区总数 = 参与排名园区数 + 未归属行业园区数 + 无城市归属行数 + 名称含联系方式已丢弃行数；park_count 为城市内产业标签归属该行业的园区数，仅参与排名园区计入各行业统计"
   },
   "城市排名来源": "cluster_counts.json",
   "说明": "",
@@ -811,7 +814,7 @@
 
 ## bt_trade_curves
 
-条件：数据已入库（本地基线，data_source=cache，0 次拉取）
+条件：数据已入库（本地基线，data_source=cache，0 次拉取；yoy_growth_rate 为滚动 4 季同比）
 
 ```json
 {
@@ -868,7 +871,7 @@
     5827032.63,
     8658247.69
   ],
-  "CAGR": 0.4808,
+  "yoy_growth_rate": 0.4808,
   "lifecycle_stage": "stable",
   "data_source": "cache",
   "used_hs_code": "854330",
@@ -893,7 +896,7 @@
   "中国出口季度数据": [],
   "中国出口季度标签": [],
   "全球进口季度数据": [],
-  "CAGR": null,
+  "yoy_growth_rate": null,
   "lifecycle_stage": "unknown",
   "data_source": "unavailable",
   "degraded": true,
@@ -914,7 +917,7 @@
   "中国出口季度数据": [],
   "中国出口季度标签": [],
   "全球进口季度数据": [],
-  "CAGR": null,
+  "yoy_growth_rate": null,
   "lifecycle_stage": "unknown",
   "data_source": "unavailable",
   "degraded": true,
@@ -1012,7 +1015,7 @@
     "type": "third_party",
     "attribution": "Source: CBAM Guide (cbamguide.com)",
     "stale": false,
-    "fetched_on": "2026-12-11",
+    "fetched_on": "2026-12-12",
     "note": "欧盟委员会于 2026-10-05 公布的 Q3 2026 CBAM 证书价格（适用进口期 2026-07-01 to 2026-09-30），2026 年内按进口季度适用；2026 年第 4 季度的证书价格尚未公布（每季度结束后一周内公布），暂用最近一季（Q3 2026）的价格；价格经第三方接口转发，以欧盟委员会官网公布值为准"
   },
   "每吨成本区间_eur": [

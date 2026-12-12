@@ -53,7 +53,7 @@ python -m server.main                            # 启动：0.0.0.0:8800，路�
 |---|---|
 | `bt_hs_match` | 中文/英文关键词 → HS 编码匹配 |
 | `bt_market_screen` | WDI 宏观指标候选市场筛选 |
-| `bt_trade_curves` | 自华进口季度双曲线 + CAGR + 生命周期 |
+| `bt_trade_curves` | 自华进口季度双曲线 + yoy_growth_rate（滚动 4 季同比）+ 生命周期 |
 | `bt_bilateral` | 目标国自华年度进口额（镜像口径） |
 | `bt_industry_map` | 行业分类 + 国内产业集群匹配 |
 | `bt_validate` | 结果交叉验证 + 综合置信度 |

@@ -260,7 +260,7 @@ def test_full_chain_over_http(server_ctx):
     # ── 步骤 3 断言：选定市场的贸易双曲线（结构 + 数据源口径） ──
     for key in ("hs_code", "国家代码", "进口季度数据", "进口季度标签",
                 "中国出口季度数据", "中国出口季度标签", "全球进口季度数据",
-                "CAGR", "lifecycle_stage", "data_source", "degraded", "说明"):
+                "yoy_growth_rate", "lifecycle_stage", "data_source", "degraded", "说明"):
         assert key in r_curves, f"bt_trade_curves 缺少键 {key}"
     assert r_curves["hs_code"] == "850780"
     assert r_curves["国家代码"] == market
@@ -269,7 +269,7 @@ def test_full_chain_over_http(server_ctx):
         if r_curves["data_source"] in ("cache", "comtrade"):
             assert r_curves["degraded"] is False
             assert len(r_curves["进口季度数据"]) > 0
-            assert r_curves["CAGR"] is not None
+            assert r_curves["yoy_growth_rate"] is not None
     else:
         # 无 key 模式：该 (market, 850780) 无本地缓存 → 确定性降级
         assert r_curves["data_source"] == "unavailable"

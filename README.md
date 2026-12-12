@@ -8,7 +8,7 @@ Deterministic MCP tool service for China export analysis / 外贸出口分析的
 
 **定位**：9 个确定性数据工具（`bt_*`，MCP Server）+ 3 份方法论技能文档（`skills/`），为宿主 AI（如 WorkBuddy）提供外贸出口分析的数据底座与分析方法。所有工具均为纯确定性计算（本地字典 + UN Comtrade 官方数据），**平台不调用大模型、也不做联网检索**；推理、分析结论、行业知识与联网信息收集由宿主 AI 承担。
 
-当前版本 **v1.2.2**（变更说明见下方「版本说明」）。
+当前版本 **v1.2.3**（变更说明见下方「版本说明」）。
 
 ```
 bizdig-trade/
@@ -26,6 +26,14 @@ bizdig-trade/
 ```
 
 > **公共实例**：`https://des-hy.com/mcp`，API Key 可在 <https://des-hy.com/signup> 自助申请（每个 Key 每日 20 次免费调用、3 次免费拉取）。公共实例由**德斯氢能科技(苏州)有限公司**运营，[服务条款](https://des-hy.com/terms)与[隐私说明](https://des-hy.com/privacy)适用；逐工具的数据来源与统计口径见 [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)。
+
+### 版本说明（v1.2.3）
+
+**BREAKING：`bt_trade_curves` 的 `CAGR` 字段改名为 `yoy_growth_rate`**
+
+- 该字段实际计算的是滚动 4 季同比：（近 4 季合计 − 上 4 季合计）/ 上 4 季合计（YoY），并非复利年化的 CAGR，原命名有误导性，故按口径改名；计算公式与 null 条件不变。
+- `bt_industry_map` 的"园区数据"块补齐精确账目：园区总数（45,524）= 参与排名（9,354）+ 未归属行业（36,167）+ 无城市归属（2）+ 名称含联系方式已丢弃（1），并随返回给出恒等式口径说明。
+- docs/DATA_SOURCES.md 新增「逐工具权限与副作用审计」表（网络访问 / 写入副作用 / 鉴权），覆盖全部 9 个工具，供宿主与目录审核方核对。
 
 ### 版本说明（v1.2.2）
 
@@ -136,7 +144,7 @@ MCP 只负责"给数据"，"怎么分析"由 3 份方法论文档规定。任选
 | `bt_hs_match` | 产品关键词 → HS 编码列表（字面/税则/语义三通道匹配：显式编码、中国进出口税则中文品名、英文词义），无匹配或置信度低时给出改写建议 | `keyword`：产品关键词（中文/英文）或 4/6 位 HS 编码 |
 | `bt_hs_browse` | 按层级浏览中国《进出口税则》中文品名，供 Agent 在关键词未命中时逐层比对 | `chapter`：2 位章节码或中文（如 "85"）；`heading`：可选 4 位品目（如 "8507"） |
 | `bt_market_screen` | 基于 WDI 宏观指标（GDP/人均 GDP/增长率）预筛选候选出口市场，附生命周期阶段与确定性评分 | `hs_code`：HS 编码；`region`：可选区域（中文名如"东南亚"或区域代码）；`min_gdp`：可选最低 GDP 门槛（美元） |
-| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、CAGR 与生命周期阶段。数据已入库时直接读库；否则向 UN Comtrade 拉取（消耗 1 次拉取额度）并长期入库 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码（如 VN/US/JP） |
+| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、滚动 4 季同比（`yoy_growth_rate`）与生命周期阶段。数据已入库时直接读库；否则向 UN Comtrade 拉取（消耗 1 次拉取额度）并长期入库 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码（如 VN/US/JP） |
 | `bt_bilateral` | 目标国自华年度进口额（镜像口径，比中国自报出口更完整可靠），年份自动回退，结果入库 | `hs_code`：HS 编码；`country`：目标国 ISO alpha-2 代码 |
 | `bt_industry_map` | 产品关键词 → 行业分类 + 该行业各城市的完整园区数排名（含城市坐标与主要园区名称、级别、简介）；字典缺失时回退为前 5 个城市 | `keyword`：产品关键词（也可传 HS 编码）；`top_n`：可选，只返回前 N 名 |
 | `bt_cbam` | 欧盟碳关税测算：是否被覆盖、所属品类、默认排放值、碳证书价格、每吨成本区间、风险等级、政策版本与下次复核时间 | `hs_code`；`country`：目标国 ISO alpha-2 代码；`weight_tons`：可选出口重量（吨）；`actual_intensity`：可选实际排放强度（吨 CO2/吨产品） |

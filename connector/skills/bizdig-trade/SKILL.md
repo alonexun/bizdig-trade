@@ -17,7 +17,7 @@ author: alonexun
 | `bt_hs_match` | 产品关键词 → HS 编码列表（字面/税则/语义三通道），结果附中国税则中文品名；无匹配或置信度低时给出改写建议 | `keyword`：产品关键词（中文/英文）或 4/6 位 HS 编码 |
 | `bt_hs_browse` | 按层级浏览中国《进出口税则》中文品名，供关键词未命中时逐层比对 | `chapter`：2 位章节码或中文（如 "85"）；`heading`：可选 4 位品目（如 "8507"） |
 | `bt_market_screen` | WDI 宏观指标预筛选候选出口市场，附生命周期阶段与确定性评分 | `hs_code`；`region`（可选，中文名或区域代码）；`min_gdp`（可选，美元） |
-| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、CAGR 与生命周期 | `hs_code`；`country`：ISO alpha-2（如 VN/US/JP） |
+| `bt_trade_curves` | 贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、滚动 4 季同比（yoy_growth_rate）与生命周期 | `hs_code`；`country`：ISO alpha-2（如 VN/US/JP） |
 | `bt_bilateral` | 目标国自华年度进口额（镜像口径，比中国自报出口更完整可靠），年份自动回退 | `hs_code`；`country` |
 | `bt_industry_map` | 产品关键词 → 行业分类 + 该行业各城市的完整园区数排名（含城市坐标与主要园区名称、级别、简介） | `keyword`；`top_n`（可选，只要前 N 名） |
 | `bt_cbam` | 欧盟碳关税测算：是否被覆盖、默认排放值、碳价、每吨成本区间、风险等级、政策版本 | `hs_code`；`country`；`weight_tons`（可选，吨）；`actual_intensity`（可选，吨 CO2/吨产品） |
@@ -53,7 +53,7 @@ author: alonexun
 ## 置信度铁律
 
 - 高置信：`data_source` 为 `comtrade` 或 `cache`（均为 UN Comtrade 官方统计，前者本次拉取、后者已入库）；
-- 中置信：二次计算的指标（CAGR、评分、中国份额）、`incomplete: true` 的数据、按默认排放值估算的碳关税成本；
+- 中置信：二次计算的指标（yoy_growth_rate、评分、中国份额）、`incomplete: true` 的数据、按默认排放值估算的碳关税成本；
 - 低置信：估算值与联网检索到的公开信息，**必须向用户明示**并标注来源与日期。
 
 ## 降级处理

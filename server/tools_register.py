@@ -393,7 +393,9 @@ def _curves_payload(hs: str, cc: str, result: dict, source: str,
         "中国出口季度数据": result.get("china_export_quarterly", []),
         "中国出口季度标签": result.get("china_export_labels", []),
         "全球进口季度数据": result.get("global_quarterly_data", []),
-        "CAGR": cagr,
+        # 滚动 4 季同比（YoY）：（近4季和 − 上4季和）/ 上4季和。
+        # 不是复利年化的 CAGR，v1.2.3 起由 "CAGR" 改名为 yoy_growth_rate 以免误读
+        "yoy_growth_rate": cagr,
         "lifecycle_stage": result.get("lifecycle_stage", "unknown"),
         "data_source": source,
         "used_hs_code": used,
@@ -403,7 +405,7 @@ def _curves_payload(hs: str, cc: str, result: dict, source: str,
         "data_as_of": result.get("fetched_at", ""),
         "source": _TRADE_SOURCE,
         "说明": note + ("" if cagr is not None else
-                        "；有效季度不足 8 期或上期合计为 0，CAGR 不可得（null）"),
+                        "；有效季度不足 8 期或上期合计为 0，同比增速不可得（null）"),
     }
     return payload
 
@@ -415,7 +417,7 @@ def _curves_unavailable(hs: str, cc: str, note: str) -> dict:
         "进口季度数据": [], "进口季度标签": [],
         "中国出口季度数据": [], "中国出口季度标签": [],
         "全球进口季度数据": [],
-        "CAGR": None,
+        "yoy_growth_rate": None,
         "lifecycle_stage": "unknown",
         "data_source": "unavailable",
         "degraded": True,
@@ -424,7 +426,7 @@ def _curves_unavailable(hs: str, cc: str, note: str) -> dict:
 
 
 def bt_trade_curves(hs_code: str, country: str) -> dict:
-    """贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、年化增长率（CAGR）与生命周期阶段。
+    """贸易双曲线：目标国自华进口 + 中国全球出口的季度趋势、滚动 4 季同比（YoY）与生命周期阶段。
 
     参数:
         hs_code: 4/6 位 HS 编码，如 "850760"（也可写 "8507.60"，空格和点会被去掉）。
@@ -433,7 +435,7 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
     返回示例:
         {"hs_code": "854330", "国家代码": "JP",
          "进口季度数据": [7223006.03, ...], "进口季度标签": ["2024Q1", ...],
-         "中国出口季度数据": [...], "CAGR": -0.12,
+         "中国出口季度数据": [...], "yoy_growth_rate": -0.12,
          "lifecycle_stage": "declining", "data_source": "cache",
          "used_hs_code": "854330",
          "unit": "USD", "data_as_of": "2026-12-05T12:47:26+00:00",
@@ -455,7 +457,8 @@ def bt_trade_curves(hs_code: str, country: str) -> dict:
           degraded=true 并说明是请求失败。稍后重试只补拉缺失的时期，并再消耗 1 次拉取额度。
         - 库内没有 6 位编码的数据、改用 4 位（或 2 位）编码的数据时，used_hs_code 给出
           实际使用的编码，并在"说明"中注明。
-        - CAGR 为进口季度序列的年化增长率（近4季和 vs 上4季和，YoY 口径），
+        - yoy_growth_rate 为进口季度序列的滚动 4 季同比：
+          （近 4 季合计 − 上 4 季合计）/ 上 4 季合计（YoY，非复利年化的 CAGR），
           有效季度不足 8 期或上 4 季合计为 0 时为 null（不编造增长率）。
         - 金额单位一律为美元（unit=USD）；data_as_of 为库内该数据最近一次核对的 UTC 时间；
           source 为原始数据来源归属（UN Comtrade，无论缓存还是实时拉取）。
@@ -727,7 +730,9 @@ def bt_industry_map(keyword: str, top_n: int | None = None) -> dict:
 
     说明:
         - 排名来自园区明细汇总的"城市 × 行业"园区数字典（cluster_counts.json），
-          按园区数降序；数据源为产业园明细，共四万余个园区。
+          按园区数降序；数据源为运营方自行整理的产业园明细，共 45,524 行，其中仅
+          "产业"标签可归属行业的 9,354 个园区参与排名（另 36,167 行标签为"其他/空"，
+          2 行无城市归属、1 行名称含联系方式在归类前被排除）。
         - "主要园区"只附在排名前 10 的城市上（名称、级别、简介摘要），其余城市为空列表；
           需要更少城市时用 top_n 限定。
         - 平台数据只含园区名称、级别、简介与城市坐标，**不含入驻企业和园区产品**：
@@ -752,8 +757,9 @@ def bt_industry_map(keyword: str, top_n: int | None = None) -> dict:
             if ranking is None:
                 说明 = f"园区排名字典中暂无「{industry_name}」的统计，已回退为行业主要集聚城市"
 
-    # 园区数据的覆盖范围与构建日期（机器可读）：仅"产业"标签可归属行业的园区参与排名，
-    # 标签为"其他/空"的园区不计入，避免把覆盖率误读为全量统计
+    # 园区数据的覆盖范围与构建日期（机器可读）：仅"产业"标签可归属行业的园区参与排名。
+    # 账目恒等式：园区总数 = 参与排名 + 未归属行业 + 无城市归属 + 名称含联系方式已丢弃
+    # （后两类在行业归类前即被排除）
     meta = (cluster_counts.load_cluster_counts() or {}).get("meta") or {}
     园区数据 = {}
     if meta:
@@ -762,7 +768,11 @@ def bt_industry_map(keyword: str, top_n: int | None = None) -> dict:
             "园区总数": meta.get("total_parks"),
             "参与排名园区数": meta.get("parks_mapped"),
             "未归属行业园区数": meta.get("parks_unmapped"),
-            "口径": "park_count 为城市内产业标签归属该行业的园区数；仅参与排名园区数计入各行业统计",
+            "无城市归属行数": meta.get("rows_without_city"),
+            "名称含联系方式已丢弃行数": meta.get("rows_with_contact_in_name_dropped"),
+            "口径": "园区总数 = 参与排名园区数 + 未归属行业园区数 + 无城市归属行数 + "
+                    "名称含联系方式已丢弃行数；park_count 为城市内产业标签归属该行业的园区数，"
+                    "仅参与排名园区计入各行业统计",
         }
 
     if ranking:
